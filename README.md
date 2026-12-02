@@ -8,11 +8,10 @@ I did my undergrad in Computer Science in Taiwan, and I also interned as a front
 
 ## UTS Animal Logic Academy: Technical Direction
 
-- Helped build out some toolings for the lighting pipeline transition from Renderman to Karma, and enabled automation on top of these tools.
+- Built for the lighting pipeline transition from Renderman to Karma, and enabled automation on top of these tools.
 - Developed pipeline tools in DCCs including Maya, Houdini, Katana, and Nuke.
 - Troubleshot for artists on issues such as publish failures and render errors.
-
-More detailed breakdown in [yvonneyang.me
+- See projects breakdown in [yvonneyang.me
 ](https://yvonneyang.me/) and [`Projects/README.md`](Projects/README.md) for source script. 
 ---
 
