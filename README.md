@@ -12,8 +12,8 @@ I did my undergrad in Computer Science in Taiwan, and I also interned as a front
 - Developed pipeline tools in DCCs including Maya, Houdini, Katana, and Nuke.
 - Troubleshot for artists on issues such as publish failures and render errors.
 
-More detailed breakdown in [`Projects/README.md`](Projects/README.md), including the source script.
-
+More detailed breakdown in [yvonneyang.me
+](https://yvonneyang.me/) and [`Projects/README.md`](Projects/README.md) for source script. 
 ---
 
 [LinkedIn](https://www.linkedin.com/in/yvonneycyang/) | [Email](mailto:yvonneycyang@gmail.com)
