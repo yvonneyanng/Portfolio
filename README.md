@@ -15,4 +15,4 @@ I did my undergrad in Computer Science in Taiwan, and I also interned as a front
 ](https://yvonneyang.me/) and [`Projects/README.md`](Projects/README.md) for source script. 
 ---
 
-[LinkedIn](https://www.linkedin.com/in/yvonneycyang/) | [Email](mailto:yvonneycyang@gmail.com)
+[LinkedIn](https://www.linkedin.com/in/yvonneycyang/) | [Email: yvonneycyang@gmail.com](mailto:yvonneycyang@gmail.com)
