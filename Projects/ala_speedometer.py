@@ -1,3 +1,10 @@
+"""Measures how far and how fast the selected object moves over a frame range in Maya.
+
+The distance is added up frame by frame in world space, then shown in metres
+along with the duration in seconds and the average speed in m/s and km/h,
+using the scene's linear unit and frame rate.
+"""
+
 import maya.cmds as cmds
 import maya.mel as mel
 import math
@@ -12,10 +19,29 @@ except:
     import maya.OpenMayaUI as omui
 
 def maya_main_window():
+    """Gets Maya's main window as a Qt widget.
+
+    Returns:
+        The Maya main window, to use as the dialog's parent, or None if it
+        can't be found.
+    """
     ptr = omui.MQtUtil.mainWindow()
     return wrapInstance(int(ptr), QtWidgets.QWidget) if ptr else None
 
 def get_total_distance_moved(start_frame, end_frame):
+    """Adds up the distance the first selected object moves between two frames.
+
+    Steps through each frame and adds the straight-line distance between the
+    object's world positions on consecutive frames. Viewport refresh is
+    suspended while stepping, and the current frame is restored afterwards.
+
+    Args:
+        start_frame: The first frame. Swapped with end_frame if it is later.
+        end_frame: The last frame.
+
+    Returns:
+        The total distance in scene units, or None if nothing is selected.
+    """
     selection = cmds.ls(selection=True, long=True) or []
     if not selection:
         return None
@@ -47,23 +73,43 @@ def get_total_distance_moved(start_frame, end_frame):
     return total
 
 def get_unit_scale():
+    """Gets how many metres one scene unit is.
+
+    Returns:
+        The number of metres in the scene's linear unit, or 0.01 (centimetres)
+        if the unit isn't known.
+    """
     unit = cmds.currentUnit(query=True, linear=True)
     unit_scale_map={"mm": 0.001, "cm": 0.01, "m": 1.0, "in": 0.0254, "ft": 0.3048, "yd": 0.9144, "": 0.01}
     return unit_scale_map.get(unit, 0.01)
 
 
 class SpeedometerDialog(QtWidgets.QDialog):
+    """Dialog that shows the distance, duration and speed of the selected object.
+
+    The frame range can be typed in or taken from the timeline selection, the
+    playback range or a selected Camera Sequencer shot.
+    """
 
     window = None
 
     @classmethod
     def show_dialog(cls):
+        """Shows the dialog, closing any one that is already open."""
         if cls.window is not None:
             cls.window.close()
         cls.window = SpeedometerDialog(parent=maya_main_window())
         cls.window.show()
 
     def __init__(self, parent=None):
+        """Builds the frame inputs, range buttons and result labels.
+
+        Pressing Enter in the start frame moves to the end frame, and pressing
+        Enter in the end frame calculates.
+
+        Args:
+            parent: The parent widget.
+        """
         super(SpeedometerDialog, self).__init__(parent)
         self.setWindowTitle("Speedometer")
 
@@ -121,6 +167,10 @@ class SpeedometerDialog(QtWidgets.QDialog):
         layout.addWidget(self.button)
 
     def use_timeline_selection(self):
+        """Fills the frame inputs with the range highlighted on the timeline.
+
+        Does nothing if the range can't be read.
+        """
         try:
             slider = mel.eval('$tmpVar=$gPlayBackSlider')
             start, end = cmds.timeControl(slider, query=True, rangeArray=True)
@@ -130,6 +180,10 @@ class SpeedometerDialog(QtWidgets.QDialog):
             pass 
 
     def use_playback_range(self):
+        """Fills the frame inputs with the animation start and end times.
+
+        Does nothing if the range can't be read.
+        """
         try:
             start = int(cmds.playbackOptions(query=True, animationStartTime=True))
             end = int(cmds.playbackOptions(query=True, animationEndTime=True))
@@ -139,6 +193,10 @@ class SpeedometerDialog(QtWidgets.QDialog):
             pass 
 
     def use_selected_shot_range(self):
+        """Fills the frame inputs with the range of the selected Camera Sequencer shot.
+
+        Warns if no shot is selected or its range can't be read.
+        """
         try:
             shots = cmds.ls(selection=True, type="shot") or []
             if not shots:
@@ -157,6 +215,13 @@ class SpeedometerDialog(QtWidgets.QDialog):
             cmds.warning(f"Failed to get shot range: {exc}")
 
     def calculate(self):
+        """Calculates and shows the selected object's distance, duration and speed.
+
+        Empty frame inputs are outlined in red and the results are reset.
+        Warns and resets the results if nothing is selected. Distance is shown
+        in metres, duration in seconds using the scene's frame rate (24 fps if
+        it isn't known) and average speed in m/s and km/h.
+        """
         start_value = self.start_input.text()
         end_value = self.end_input.text()
 
@@ -207,3 +272,4 @@ class SpeedometerDialog(QtWidgets.QDialog):
             self.distance_label.setText(f"Distance: {distance_m:.3f} m")
             self.duration_label.setText(f"Duration: {duration_seconds:.2f} s")
             self.speed_label.setText(f"Speed: {speed_mps:.3f} m/s | {speed_kmh:.3f} km/h")
+

@@ -1,3 +1,11 @@
+"""Aligns the joints between two selected joints in Maya.
+
+Creates an alignment plane and a perpendicular plane along the chain between
+two selected joints as visual guides, with a dialog to adjust them. Aligning
+moves the joints in between onto the line joining the two selected joints, as
+seen from the chosen view.
+"""
+
 import math
 import maya.cmds as cmds
 import maya.api.OpenMaya as om
@@ -13,11 +21,30 @@ except ImportError:
 EPSILON = 1e-8
 
 def get_maya_main_window():
+    """Gets Maya's main window as a Qt widget.
+
+    Returns:
+        The Maya main window, to use as the dialog's parent.
+    """
     main_window_ptr = omui.MQtUtil.mainWindow()
     return wrapInstance(int(main_window_ptr), QtWidgets.QWidget)
 
 def make_plane(plane_axis, name, width, start_pos, end_pos):
+    """Creates a poly plane that runs along the chain between two positions.
 
+    The plane is centred between the two positions, its height runs along the
+    chain and its width runs along plane_axis.
+
+    Args:
+        plane_axis: The unit vector the plane's width runs along.
+        name: The name of the plane.
+        width: Half the width of the plane.
+        start_pos: The world position of the start joint.
+        end_pos: The world position of the end joint.
+
+    Returns:
+        The plane transform.
+    """
     # THE MATH:
     # 1. Calculate the three axes of the plane and its midpoint
     # 2. Build a rotation matrix from the three axes of the plane
@@ -63,17 +90,28 @@ def make_plane(plane_axis, name, width, start_pos, end_pos):
 
 
 class JointAlignment(QtWidgets.QDialog):
-    
+    """Dialog that creates guide planes and aligns joints between two joints.
+
+    Each set of planes is kept in a group named after the two joints, listed
+    in a dropdown. The controls show and edit the planes of the selected group.
+    """
+
     window = None
 
     @classmethod
     def show_dialog(cls):
+        """Shows the dialog, closing any one that is already open."""
         if cls.window is not None:
             cls.window.close()
         cls.window = cls(parent=get_maya_main_window())
         cls.window.show()
 
     def __init__(self, parent=None):
+        """Builds the UI, lists existing plane groups and watches for deletions.
+
+        Args:
+            parent: The parent widget.
+        """
         super().__init__(parent)
         self.setWindowTitle("Joints Alignment")
         self.setMinimumWidth(320)
@@ -84,6 +122,10 @@ class JointAlignment(QtWidgets.QDialog):
         self._node_removed_cb = om.MDGMessage.addNodeRemovedCallback(self._on_node_removed, "transform")
 
     def build_ui(self):
+        """Builds the view options, group controls and plane controls.
+
+        The plane controls start disabled until a group is selected.
+        """
         layout = QtWidgets.QVBoxLayout(self)
         layout.setSpacing(6)
 
@@ -237,6 +279,18 @@ class JointAlignment(QtWidgets.QDialog):
         layout.addLayout(row)
 
     def _get_vectors(self):
+        """Gets the positions and plane axes from the two selected joints.
+
+        The perpendicular axis is at right angles to both the chain and the
+        chosen view, and the align axis is at right angles to the chain and the
+        perpendicular axis.
+
+        Returns:
+            The start position, end position, align axis, perpendicular axis
+            and the two joints' short names, or all None with a warning if
+            the selection isn't two joints, the joints are at the same position
+            or the chain is parallel to the view.
+        """
         selected = cmds.ls(selection=True, type='joint', long=True)
         if len(selected) != 2:
             cmds.warning("Please select exactly two joints.")
@@ -274,6 +328,11 @@ class JointAlignment(QtWidgets.QDialog):
         return start_pos, end_pos, plane_align_axis, plane_perp_axis, joint_short_names
 
     def create_group(self):
+        """Creates an align and a perpendicular plane for the selected joints.
+
+        The planes are grouped under {start}_{end}_planes, which is added to
+        the dropdown and selected.
+        """
         start_pos, end_pos, plane_align_axis, plane_perp_axis, joint_short_names = self._get_vectors()
         if start_pos is None:
             return
@@ -297,6 +356,11 @@ class JointAlignment(QtWidgets.QDialog):
         self.delete_btn.setEnabled(True)
 
     def _restore_groups(self):
+        """Adds plane groups already in the scene to the dropdown.
+
+        Only groups that still have both their align and perpendicular planes
+        are added.
+        """
         all_nodes = cmds.ls("*_planes*", type="transform") or []
         groups = [n for n in all_nodes if not n.endswith("_align") and not n.endswith("_perp")]
         for group in groups:
@@ -313,6 +377,14 @@ class JointAlignment(QtWidgets.QDialog):
             self.delete_btn.setEnabled(True)
 
     def align_joints(self):
+        """Moves the joints between the two selected joints onto their chain.
+
+        Each joint in between is moved to the closest point on the line from
+        the start joint to the end joint, keeping its position along the
+        chosen view's axis. The end joint is put back at its world position.
+        Warns if the selection isn't two joints or the end joint isn't below
+        the start joint through first children.
+        """
         selected = cmds.ls(selection=True, type='joint', long=True)
         if len(selected) != 2:
             cmds.warning("Please select exactly two joints.")
@@ -358,6 +430,11 @@ class JointAlignment(QtWidgets.QDialog):
         cmds.xform(end_joint, worldSpace=True, translation=end_joint_world_pos)
 
     def on_group_changed(self):
+        """Updates the plane controls to match the selected group.
+
+        The controls are disabled if the group, its planes or their polyPlane
+        nodes no longer exist.
+        """
         name = self.dropdown.currentText()
         if not name:
             self._set_controls_enabled(False)
@@ -396,6 +473,14 @@ class JointAlignment(QtWidgets.QDialog):
             w.blockSignals(False)
 
     def _on_node_removed(self, node, client_data):
+        """Removes a deleted group from the dropdown.
+
+        Called when a transform is removed from the scene.
+
+        Args:
+            node: The removed node.
+            client_data: Unused data passed by the callback.
+        """
         try:
             if not self.isVisible():
                 return
@@ -414,15 +499,30 @@ class JointAlignment(QtWidgets.QDialog):
             pass
 
     def closeEvent(self, event):
+        """Removes the node removed callback when the dialog closes.
+
+        Args:
+            event: The close event.
+        """
         om.MMessage.removeCallback(self._node_removed_cb)
         super().closeEvent(event)
 
     def _set_controls_enabled(self, enabled):
+        """Enables or disables the plane controls.
+
+        Args:
+            enabled: Whether the controls are enabled.
+        """
         widgets = [self.toggle_align_btn, self.toggle_perp_btn, self.flip_align_btn, self.flip_perp_btn, self.sub_align_width, self.sub_align_height, self.sub_perp_width, self.sub_perp_height, self.width_align, self.width_perp]
         for w in widgets:
             w.setEnabled(enabled)
 
     def delete_group(self):
+        """Deletes the selected group and its planes and removes it from the dropdown.
+
+        The node removed callback is paused during the delete so the group
+        isn't removed from the dropdown twice.
+        """
         name = self.dropdown.currentText()
         if not name:
             return
@@ -441,6 +541,13 @@ class JointAlignment(QtWidgets.QDialog):
         self._node_removed_cb = om.MDGMessage.addNodeRemovedCallback(self._on_node_removed, "transform")
 
     def current_data(self):
+        """Gets the nodes of the selected group.
+
+        Returns:
+            A dict with the group, the align and perpendicular plane
+            transforms and their polyPlane nodes, or None if any of them no
+            longer exist.
+        """
         name = self.dropdown.currentText()
         if not name or not cmds.objExists(name):
             return None
@@ -461,6 +568,11 @@ class JointAlignment(QtWidgets.QDialog):
         }
 
     def update_subdivisions(self, plane_type):
+        """Sets a plane's subdivisions from its spin boxes.
+
+        Args:
+            plane_type: "align" or "perp".
+        """
         data = self.current_data()
         if data and cmds.objExists(data[f"node_{plane_type}"]):
             width = getattr(self, f"sub_{plane_type}_width").value()
@@ -469,6 +581,13 @@ class JointAlignment(QtWidgets.QDialog):
             cmds.setAttr(f"{data[f'node_{plane_type}']}.subdivisionsHeight", height)
 
     def update_plane_width(self, plane_type):
+        """Sets a plane's width from its spin box.
+
+        The spin box gives half the width.
+
+        Args:
+            plane_type: "align" or "perp".
+        """
         data = self.current_data()
         if not data or not cmds.objExists(data[f"node_{plane_type}"]):
             return
@@ -476,11 +595,22 @@ class JointAlignment(QtWidgets.QDialog):
         cmds.setAttr(f"{data[f'node_{plane_type}']}.width", width * 2)
 
     def flip_normal(self, plane_type):
+        """Reverses a plane's normals.
+
+        Args:
+            plane_type: "align" or "perp".
+        """
         data = self.current_data()
         if data and cmds.objExists(data[f"plane_{plane_type}"]):
             cmds.polyNormal(data[f"plane_{plane_type}"], normalMode=0, userNormalMode=0, ch=1)
 
     def toggle_plane(self, plane_type, checked):
+        """Shows or hides a plane and updates its button's text.
+
+        Args:
+            plane_type: "align" or "perp".
+            checked: Whether the button is checked, which hides the plane.
+        """
         data = self.current_data()
         if data and cmds.objExists(data[f"plane_{plane_type}"]):
             cmds.setAttr(f"{data[f'plane_{plane_type}']}.visibility", not checked)
