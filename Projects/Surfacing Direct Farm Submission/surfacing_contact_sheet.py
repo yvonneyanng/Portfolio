@@ -1,3 +1,9 @@
+"""Builds the hoiiotool command for a surfacing contact sheet frame.
+
+Each frame tiles the four passes in a 2x2 grid, each pass showing its beauty
+and AOVs with labels. Writes an EXR, then a display-referred JPG for review.
+"""
+
 import hou
 
 
@@ -36,10 +42,30 @@ JPEG_QUALITY = 100
 
 
 def get_output_paths(frames: list[int], pattern: str) -> dict[int, str]:
+    """Expands an output path pattern for each frame.
+
+    Args:
+        frames: The frame numbers.
+        pattern: The path pattern, e.g. EXR_PATTERN or JPG_PATTERN.
+
+    Returns:
+        Each frame mapped to its path.
+    """
     return {f: hou.text.expandStringAtFrame(pattern, f) for f in frames}
 
 
 def build_command(pass_exrs: dict[str, str], exr_output: str, jpg_output: str) -> list[str]:
+    """Builds the hoiiotool command for one contact sheet frame.
+
+    Args:
+        pass_exrs: Each pass name mapped to its rendered EXR for the frame. The
+            names must be in PASS_TITLES.
+        exr_output: The contact sheet EXR to write.
+        jpg_output: The contact sheet JPG to write.
+
+    Returns:
+        The command's argv.
+    """
     argv = ["hoiiotool"]
     for pass_name, exr in pass_exrs.items():
         argv += get_pass_block_args(exr, PASS_TITLES[pass_name])
@@ -51,17 +77,27 @@ def build_command(pass_exrs: dict[str, str], exr_output: str, jpg_output: str) -
 
 
 def get_pass_block_args(exr: str, title: str) -> list[str]:
-    '''
-    mosaic_2x1(
-        beauty,
-        mosaic_2x2(
-            diffuse,
-            reflection,
-            transmission,
-            mosaic_2x2(albedo, coat, emission, sss)
+    """Builds the hoiiotool args that tile one pass into a block.
+
+    Layout:
+
+        mosaic_2x1(
+            beauty,
+            mosaic_2x2(
+                diffuse,
+                reflection,
+                transmission,
+                mosaic_2x2(albedo, coat, emission, sss)
+            )
         )
-    )
-    '''
+
+    Args:
+        exr: The pass's rendered EXR.
+        title: The title drawn on the beauty.
+
+    Returns:
+        The args, which leave the block as one image on the hoiiotool stack.
+    """
     args = [exr, "--subimage", "C", "--ch", "R,G,B,A"]
     args += get_label_args(title, TITLE_SIZE)
     for aov, label in MEDIUM_AOVS.items():
@@ -79,6 +115,16 @@ def get_pass_block_args(exr: str, title: str) -> list[str]:
 
 
 def get_aov_args(exr: str, aov: str, scale: str) -> list[str]:
+    """Builds the hoiiotool args that load an AOV as RGB and resize it.
+
+    Args:
+        exr: The pass's rendered EXR.
+        aov: The AOV's subimage name in the EXR.
+        scale: The resize amount, e.g. 50%.
+
+    Returns:
+        The args.
+    """
     return [
         exr, "--subimage", aov, "--ch", f"R={aov}.R,G={aov}.G,B={aov}.B",
         "--resize", scale,
@@ -86,6 +132,15 @@ def get_aov_args(exr: str, aov: str, scale: str) -> list[str]:
 
 
 def get_label_args(label: str, size: int) -> list[str]:
+    """Builds the hoiiotool args that draw white text on the top-left of an image.
+
+    Args:
+        label: The text.
+        size: The font size in pixels.
+
+    Returns:
+        The args.
+    """
     x = int(size * 0.3)
     y = size
     font = hou.text.expandString(FONT)
@@ -93,6 +148,16 @@ def get_label_args(label: str, size: int) -> list[str]:
 
 
 def get_jpg_args(jpg_output: str) -> list[str]:
+    """Builds the hoiiotool args that write the contact sheet as a review JPG.
+
+    Drops alpha and converts from ACEScg to the display view.
+
+    Args:
+        jpg_output: The JPG to write.
+
+    Returns:
+        The args.
+    """
     return [
         "--ch", "R,G,B",
         "--iscolorspace", OCIO_FROM_SPACE,

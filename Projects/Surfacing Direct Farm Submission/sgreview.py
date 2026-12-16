@@ -1,3 +1,9 @@
+"""Farm task that submits a review movie to ShotGrid.
+
+Run with hython as a surfacing job's Submit Review task, after the movie is
+made from the contact sheet JPGs.
+"""
+
 import sys
 from optparse import OptionParser
 
@@ -5,7 +11,12 @@ import hou
 import houdini_pipeline.shotgun as hpshotgun
 
 
-def main():
+def main() -> None:
+    """Submits the review movie and frames given on the command line.
+
+    Exits with an error if a required option is missing or the submission
+    fails.
+    """
     p = OptionParser()
     p.add_option("--movie", dest='movie', action='store')
     p.add_option("--frames", dest='frames', action='store')
