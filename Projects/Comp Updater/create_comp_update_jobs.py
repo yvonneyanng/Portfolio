@@ -13,7 +13,7 @@ def get_update_cmd(shot, extra_args=""):
     return [
         '/opt/rez/bin/rez/rez-env',
         'nuke_pipeline',
-        'nuke',
+        f'nuke-{os.environ.get("REZ_NUKE_MAJOR_VERSION", "")}.{os.environ.get("REZ_NUKE_MINOR_VERSION", "")}',
         proj_code,
         '--',
         'bash',
@@ -29,7 +29,7 @@ def make_update_job(shot, extra_args=""):
 
     job = tractor.api.author.Job()
     job.title = job_title
-    job.envkey = ['rez-pkgs=nuke_pipeline nuke {0}'.format(proj_code)]
+    job.envkey = [f'rez-pkgs=nuke_pipeline nuke-{os.environ.get("REZ_NUKE_MAJOR_VERSION", "")}.{os.environ.get("REZ_NUKE_MINOR_VERSION", "")} {proj_code}']
     job.atleast = 1
     job.service = 'bash'
     job.tier = 'default'

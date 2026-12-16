@@ -17,6 +17,7 @@ import math
 import os
 import re
 from pathlib import Path
+from typing import Any, Callable, Iterable
 
 import nuke
 import sgtk
@@ -30,6 +31,7 @@ elif nuke.NUKE_VERSION_MAJOR < 16:
 else:
     from PySide6 import QtCore, QtWidgets
 
+# TODO: MOVE THESE TO SOMEWHERE ELSE, LIKE A CONFIG FILE, SO THEY CAN BE MODIFIED PER PROJECT, AND NOT HARD-CODED IN THE SCRIPT
 CG_PASSES = {
     'char':    {'puzzleMattes': True},
     'monster': {'puzzleMattes': True},
@@ -38,10 +40,14 @@ CG_PASSES = {
     'char03':  {'puzzleMattes': True},
     'char04':  {'puzzleMattes': True},
     'prop':    {'puzzleMattes': True},
+    'set':     {'puzzleMattes': True},
     'env':     {'puzzleMattes': True},
     'fx':      {'puzzleMattes': False},
     'fog':     {'puzzleMattes': False},
     'volume':  {'puzzleMattes': False},
+    'eyes':    {'puzzleMattes': False, 'operation': 'plus'},
+    'sky':     {'puzzleMattes': False, 'operation': 'under', 'lpe': False},
+    'bg':      {'puzzleMattes': False, 'operation': 'under', 'lpe': False},
 }
 EXCLUDED_PASS_NAMES = {'bty', 'ambient_occlusion_feet', 'macbethprobe'}
 
@@ -60,20 +66,24 @@ if PROJECT_FORMAT is None:
     PROJECT_FORMAT = nuke.root().format()
 
 BUILD_GAP_X = 200.0
-
+PASS_SPACING = 340
 
 # ---------------------------------------------------------------------------- #
 #                                Layout helpers                                #
 # ---------------------------------------------------------------------------- #
-def _nodeRightEdge(node) -> float:
+def _nodeRightEdge(node: nuke.Node) -> float:
+    '''
+    Returns the x position of node's right edge in the DAG, using bdwidth for Backdrops.
+    '''
     if node.Class() == 'BackdropNode':
         return node.xpos() + node['bdwidth'].value()
     return node.xpos() + node.screenWidth()
 
 
-def _shiftBuildToAvoidOverlap(newNodes, existingNodes, gap=BUILD_GAP_X) -> None:
+def _shiftBuildToAvoidOverlap(newNodes: set, existingNodes: set, gap: float = BUILD_GAP_X) -> None:
     '''
-    To avoid two graphs overlapping if both are built in the same comp, computing from live graph.
+    Pushes newNodes right until their left edge (backdrops included) clears existingNodes' right edge by gap.
+    Used both between whole builds in the same comp and between sections of one build, computing from the live graph.
     '''
     if not newNodes or not existingNodes:
         return
@@ -90,7 +100,12 @@ def _shiftBuildToAvoidOverlap(newNodes, existingNodes, gap=BUILD_GAP_X) -> None:
 _SEQUENCE_FRAME_RE = re.compile(r'\.\d+\.[^./]+$')
 _FRAME_NUMBER_RE = re.compile(r'\.(\d+)\.[^./]+$')
 
-def oracleStatsText(nodeName, frame):
+def oracleStatsText(nodeName: str, frame: int) -> str:
+    '''
+    Reads the Karma render stats from the Read's EXR metadata at frame and returns the Pixel Samples and oracle Threshold
+    (variance) as label lines. Called live from a Text2 [python] expression in the Oracle Variance section.
+    Returns '' if the node or stats are missing.
+    '''
     readNode = nuke.toNode(nodeName)
     if readNode is None:
         return ''
@@ -125,7 +140,13 @@ def oracleStatsText(nodeName, frame):
 
 _sequenceMaxUsageCache = {}
 
-def sequenceMaxUsageText(nodeName):
+def sequenceMaxUsageText(nodeName: str) -> str:
+    '''
+    Scans the render stats of every frame of the Read's sequence on disk and returns 'Max: <ram> | <time>',
+    using the frames with the highest peak memory and the longest wall clock time.
+    Called live from a Text2 [python] expression on the pass tiles. Non-empty results are cached per (node, file path).
+    Returns '' if nothing is found.
+    '''
     readNode = nuke.toNode(nodeName)
     if readNode is None:
         return ''
@@ -180,7 +201,12 @@ def sequenceMaxUsageText(nodeName):
 
 
 class Loader():
-    def __init__(self):
+    '''
+    Finds the shot's lighting renders on disk from the Toolkit context (lighting/renders, or lighting/review if that is empty),
+    lists the versions newest first, sets and locks the root frame range from ShotGrid, and creates and updates Read nodes.
+    isContext stays False if there is no shot context or no render versions.
+    '''
+    def __init__(self) -> None:
         self.shotPath = ""
         self.publishes = ""
         self.versions = ""
@@ -220,12 +246,18 @@ class Loader():
         else:
             return
 
-    def get_sg_frame_range(self, shotId):
+    def get_sg_frame_range(self, shotId: int) -> tuple:
+        '''
+        Returns the shot's (sg_head_in, sg_tail_out) from ShotGrid.
+        '''
         head_in = self.tk.shotgun.find_one('Shot', [['id', 'is', shotId]], ['sg_head_in'])['sg_head_in']
         tail_out = self.tk.shotgun.find_one('Shot', [['id', 'is', shotId]], ['sg_tail_out'])['sg_tail_out']
         return head_in, tail_out
 
     def refreshVersions(self) -> None:
+        '''
+        Re-lists the version folders on disk and updates versions and latest, if any are found.
+        '''
         if not self.isContext:
             return
         versions = sorted((p.name for p in Path(self.publishes).iterdir() if p.is_dir()), reverse=True)
@@ -236,13 +268,13 @@ class Loader():
     # ---------------------------------------------------------------------------- #
     #                              Read node creation                              #
     # ---------------------------------------------------------------------------- #
-    def get_padding(self, seqNumbers) -> str:
+    def get_padding(self, seqNumbers: str) -> str:
         '''
         Get correct number of padding for image sequence
         '''
         return '#' * len(seqNumbers)
 
-    def listSequenceFiles(self, directory) -> list:
+    def listSequenceFiles(self, directory: str) -> list:
         '''
         List all files in a directory that match the image sequence pattern.
         '''
@@ -252,7 +284,7 @@ class Loader():
             if os.path.isfile(os.path.join(directory, f)) and _SEQUENCE_FRAME_RE.search(f)
         ]
 
-    def createSeqPath(self, imageSequenceFolder, files=None) -> tuple[str, str]:
+    def createSeqPath(self, imageSequenceFolder: str, files: list = None) -> tuple[str, str]:
         '''
         Create a nuke image sequence path with proper padding count
         '''
@@ -276,7 +308,11 @@ class Loader():
 
         return None, None
 
-    def populateReadNode(self, imageSequencePath, files=None, readNode=None) -> nuke.Node:
+    def populateReadNode(self, imageSequencePath: str, files: list = None, readNode: nuke.Node = None) -> nuke.Node:
+        '''
+        Points a Read at the sequence and sets its frame range from the first and last files on disk,
+        with on_error set to nearest frame. Creates a new Read if readNode isn't given.
+        '''
         if files is None:
             imageSequenceFolder = os.path.split(imageSequencePath)[0]
             files = self.listSequenceFiles(imageSequenceFolder)
@@ -295,7 +331,11 @@ class Loader():
 
         return readNode
 
-    def loadSequence(self, directory) -> nuke.Node:
+    def loadSequence(self, directory: str) -> nuke.Node:
+        '''
+        Creates a Read for the sequence in directory, preferring the denoised files.
+        Returns None, with a warning, if there are no frames.
+        '''
         files = self.listSequenceFiles(directory)
         path, _ = self.createSeqPath(directory, files)
         if not path:
@@ -303,7 +343,12 @@ class Loader():
         else:
             return self.populateReadNode(path, files)
 
-    def findExistingReadForPass(self, directory) -> nuke.Node:
+    def findExistingReadForPass(self, directory: str) -> nuke.Node:
+        '''
+        Finds the Read in the script that reads this pass at any version, by building every path the pass's
+        Toolkit template can produce with the version left open and matching Read file paths against them.
+        Returns None if there is no match or the path doesn't fit a template.
+        '''
         path, unpaddedPath = self.createSeqPath(directory)
         if not path:
             return None
@@ -322,7 +367,7 @@ class Loader():
                 return node
         return None
 
-    def swapMacbethPlaceholder(self, path, files) -> bool:
+    def swapMacbethPlaceholder(self, path: str, files: list) -> bool:
         '''
         Finds the macbeth placeholder Constant built by createBalls when macbeth wasn't
         rendered yet, and replaces it with a real Read node.
@@ -353,7 +398,12 @@ class Loader():
 
         return True
 
-    def updateLighting(self, version) -> None:
+    def updateLighting(self, version: str) -> None:
+        '''
+        Points the existing diagnostics Reads at the given version without rebuilding anything.
+        Checks macbethprobe, every <cgPass>_raw and the pass folders in that version, and swaps in a real macbeth Read
+        if the placeholder is still there. Shows whether anything changed.
+        '''
         versionDir = os.path.join(self.publishes, version)
         passNames = ['macbethprobe'] + [name + '_raw' for name in CG_PASSES]
         if os.path.isdir(versionDir):
@@ -392,7 +442,10 @@ class Loader():
             nuke.message('Lighting is already up to date at version ' + version + '.')
 
 
-def _registerProjectFormat(detectedFormat) -> "nuke.Format":
+def _registerProjectFormat(detectedFormat: nuke.Format) -> "nuke.Format":
+    '''
+    Returns an existing format with the same width, height and pixel aspect, or registers a new project_<W>x<H> format.
+    '''
     width, height = detectedFormat.width(), detectedFormat.height()
     pixelAspect = detectedFormat.pixelAspect()
     existing = next(
@@ -407,7 +460,7 @@ def _registerProjectFormat(detectedFormat) -> "nuke.Format":
     return next((f for f in nuke.formats() if f.name() == name), detectedFormat)
 
 
-def _applyDiagnosticsReadSettings(readNode, lockFormat=False) -> nuke.Node:
+def _applyDiagnosticsReadSettings(readNode: nuke.Node, lockFormat: bool = False) -> nuke.Node:
     '''
     Standard knob settings shared by every Read node in this comp.
     '''
@@ -425,17 +478,30 @@ def _applyDiagnosticsReadSettings(readNode, lockFormat=False) -> nuke.Node:
 
 
 class LightingDiagnostics():
-    def __init__(self):
+    '''
+    Builds the diagnostics sections into the current script.
+    The sections share state, so they have to be built in order: the Passes section fills cgReads,
+    cgTileNodes and auxTileNodes, which the Slap Comp and usage labels then use.
+    '''
+    def __init__(self) -> None:
         self.loader = Loader()
         self.reads = {}
         self.cgReads = {}
         self.cgTileNodes = {}
         self.auxTileNodes = {}
+        # Already-existing reads a section repositions into itself, so buildSection moves them with it.
+        self.movedReads = []
 
     # ---------------------------------------------------------------------------- #
     #                                 Data loading                                 #
     # ---------------------------------------------------------------------------- #
-    def loadPasses(self, xpos, ypos, passFilter=None) -> dict:
+    def loadPasses(self, xpos: float, ypos: float, passFilter: set = None) -> dict:
+        '''
+        Loads the plate and every pass of the selected version in a row, skipping _raw folders, excluded passes and
+        CG passes left out of the LPEs. The first Read loaded sets the project format.
+        passFilter limits which names are loaded ('plate' included).
+        Returns {passName: read} and stores it in self.reads.
+        '''
         reads = {}
         readSpacing = 110
         readXpos = xpos
@@ -458,6 +524,9 @@ class LightingDiagnostics():
                     continue
                 if passFilter is not None and passName not in passFilter:
                     continue
+                # CG reads loaded here only feed the LPE section, so skip passes excluded from it.
+                if not CG_PASSES.get(passName, {}).get('lpe', True):
+                    continue
                 directory = os.path.join(versionDir, passName, 'lightgroups', 'primary', 'exr')
                 if os.path.isdir(directory):
                     readNode = self.loader.loadSequence(directory)
@@ -469,6 +538,19 @@ class LightingDiagnostics():
 
         self.reads = reads
         return reads
+
+    def findExtraCGPasses(self) -> list:
+        '''
+        Returns the pass folders in the selected version that aren't in CG_PASSES, AUX_PASSES or EXCLUDED_PASS_NAMES, sorted.
+        '''
+        versionDir = os.path.join(self.loader.publishes, self.loader.latest)
+        if not os.path.isdir(versionDir):
+            return []
+        knownPasses = set(CG_PASSES) | set(AUX_PASSES) | EXCLUDED_PASS_NAMES
+        return sorted(
+            p for p in os.listdir(versionDir)
+            if p not in knownPasses and os.path.isdir(os.path.join(versionDir, p))
+        )
 
     def findLatestPlateExrDir(self) -> str:
         '''
@@ -487,7 +569,7 @@ class LightingDiagnostics():
                 return plateExrDir
         return None
 
-    def loadFreshPassRead(self, passName, xpos, ypos, raw=False) -> nuke.Node:
+    def loadFreshPassRead(self, passName: str, xpos: float, ypos: float, raw: bool = False) -> nuke.Node:
         '''
         Loads a fresh Read for passName from the latest version dir, positions
         it, and applies the standard diagnostics settings. 
@@ -506,41 +588,7 @@ class LightingDiagnostics():
         readNode.setXYpos(xpos, ypos)
         return _applyDiagnosticsReadSettings(readNode)
 
-    def createRawUsageBlock(self, xpos, ypos) -> dict:
-        '''
-        Builds a raw Read per pass, for the resource usage information.
-        Returns {passName: {'read': rawReadNode, 'maxLabel': baked 'RAM Max: x | Wall Clock Max: y'}}
-        for attachUsageLabels to wire a live per-frame readout and the sequence max onto the Passes section's tile labels.
-        '''
-        passSpacing = 110
-        passXpos = xpos
-        rawReads = []
-        usageData = {}
-
-        for passName in list(CG_PASSES) + list(AUX_PASSES):
-            readNode = self.loadFreshPassRead(passName, passXpos, ypos, raw=True)
-            if not readNode:
-                continue
-            rawReads.append(readNode)
-            passXpos += passSpacing
-
-            usageData[passName] = {
-                'read': readNode,
-                'maxLabel': (
-                    "[python {__import__('lightingDiagnostics').sequenceMaxUsageText(%r)}]"
-                    % readNode.fullName()
-                ),
-            }
-
-        if rawReads:
-            self.makeBackdrop(
-                rawReads,
-                '<center>raw', tile_color=676813311, z_order=-2.0, note_font_size=80.0
-            )
-
-        return usageData
-
-    def attachUsageLabels(self, usageData) -> None:
+    def attachUsageLabels(self) -> None:
         '''
         Appends each pass's resource usage as extra lines onto that pass's tile label, which is live per-frame RAM/time and sequence max.
         '''
@@ -549,27 +597,36 @@ class LightingDiagnostics():
         if expressionArrows:
             expressionArrows.setValue(False)
 
-        for passName, data in usageData.items():
-            tileNode = self.cgTileNodes.get(passName) or self.auxTileNodes.get(passName)
-            if not tileNode:
-                continue
+        tileNodes = {}
+        tileNodes.update(self.cgTileNodes)
+        tileNodes.update(self.auxTileNodes)
+
+        for passName, tileNode in tileNodes.items():
             textNode = tileNode.input(0)
             if not textNode:
                 continue
 
-            rawReadName = data['read'].name()
+            # Look the Read up by pass name: aux tiles have custom nodes (Shuffle2, Merge2) between the Read and the Text2.
+            readNode = self.cgReads.get(passName) or self.reads.get(passName)
+            if not readNode:
+                continue
+            readName = readNode.name()
+
             liveLine = (
                 "[python {'Current: ' + "
                 "(lambda n: str(n.metadata('exr/renderMemory_s', nuke.frame()) or '')"
                 " + ' | ' + str(n.metadata('exr/renderTime_s', nuke.frame()) or '')[:-3])"
                 "(nuke.toNode('%s'))"
                 "}]"
-                % rawReadName
+                % readName
             )
 
-            lines = [textNode['message'].getValue(), liveLine]
-            if data['maxLabel']:
-                lines.append(data['maxLabel'])
+            maxLine = (
+                "[python {__import__('lightingDiagnostics').sequenceMaxUsageText(%r)}]"
+                % readName
+            )
+
+            lines = [textNode['message'].value(), liveLine, maxLine]
             message = '\n'.join(lines)
 
             textNode['message'].fromScript(message)
@@ -580,13 +637,18 @@ class LightingDiagnostics():
     # ---------------------------------------------------------------------------- #
     #                       Shared reusable building blocks                        #
     # ---------------------------------------------------------------------------- #
-    def makeBackdrop(self, nodes, label, tile_color, note_font_size=50.0, z_order=None, note_font='Segoe UI Bold', note_font_color=4294967295, width=None, height=None, padding=50.0, padding_top=100.0) -> nuke.Node:
-        def nodeRight(n):
+    def makeBackdrop(self, nodes: list, label: str, tile_color: int, note_font_size: float = 50.0, z_order: float = None, note_font: str = 'Segoe UI Bold', note_font_color: int = 4294967295, width: float = None, height: float = None, padding: float = 50.0, padding_top: float = 100.0) -> nuke.Node:
+        '''
+        Creates a Backdrop around nodes (Backdrops included) with padding, at least 500 wide and wide enough for its label.
+        width forces the width around the same centre, and height forces the height on top of the label space.
+        The top padding grows with the font size so the label fits.
+        '''
+        def nodeRight(n: nuke.Node) -> float:
             if n.Class() == 'BackdropNode':
                 return n.xpos() + n['bdwidth'].value()
             return n.xpos() + n.screenWidth()
 
-        def nodeBottom(n):
+        def nodeBottom(n: nuke.Node) -> float:
             if n.Class() == 'BackdropNode':
                 return n.ypos() + n['bdheight'].value()
             return n.ypos() + n.screenHeight()
@@ -638,13 +700,28 @@ class LightingDiagnostics():
             bd['note_font_color'].setValue(note_font_color)
         return bd
 
-    def centeredXpos(self, nodes) -> float:
+    def buildSection(self, build: Callable[[], Any], leftOf: set, gap: float) -> tuple[Any, set]:
+        '''
+        Runs build(), then shifts every node it created or repositioned so the whole section,
+        backdrops included, sits right of leftOf. Backdrops grow outward (min width, label width,
+        tile rows centered under reads), so the start xpos alone can't guarantee no overlap.
+        Returns build()'s result and the section's nodes.
+        '''
+        before = set(nuke.allNodes())
+        self.movedReads = []
+        result = build()
+        sectionNodes = (set(nuke.allNodes()) - before) | set(self.movedReads)
+        self.movedReads = []
+        _shiftBuildToAvoidOverlap(sectionNodes, set(leftOf) - sectionNodes, gap)
+        return result, sectionNodes
+
+    def centeredXpos(self, nodes: list) -> float:
         '''
         Returns the x position that centers a new node under the horizontal span of `nodes`.
         '''
         return (min(n.xpos() for n in nodes) + max(n.xpos() for n in nodes)) / 2.0
 
-    def restPassOrder(self, passNames) -> list:
+    def restPassOrder(self, passNames: Iterable[str]) -> list:
         '''
         Orders a set of VFX pass names.
         '''
@@ -653,7 +730,13 @@ class LightingDiagnostics():
         unknown = sorted(name for name in passNames if name not in AUX_PASSES)
         return known + unknown
 
-    def styleTextLabel(self, text, message, box=None, titleLabel=False, color=None, xjustify=None) -> nuke.Node:
+    def styleTextLabel(self, text: nuke.Node, message: str, box: tuple = None, titleLabel: bool = False, color: list = None, xjustify: str = None) -> nuke.Node:
+        '''
+        Styles a Text2 node as a tile label, with the font size as a fraction of the image height.
+        By default the label box is a 101 px strip at the top of the frame, or at the bottom (left/bottom justified)
+        for a titleLabel. box, color and xjustify override those.
+        Returns the Text2 node.
+        '''
         text.forceValidate()
         frameHeight = text.format().height()
         frameWidth = text.format().width()
@@ -684,7 +767,7 @@ class LightingDiagnostics():
             text['xjustify'].fromScript(xjustify)
         return text
 
-    def createNamedLayerTiles(self, inputNode, prefix, centerXpos, ypos) -> list:
+    def createNamedLayerTiles(self, inputNode: nuke.Node, prefix: str, centerXpos: float, ypos: float) -> list:
         '''
         Builds the Shuffle2 + Text2 tiles for each named layer in inputNode that starts with specific prefix.
         '''
@@ -707,7 +790,7 @@ class LightingDiagnostics():
 
         return tiles
 
-    def buildContactSheet(self, nodes, message, xpos, ypos, roworder=None, colorder=None, titleLabel=False, width=None, height=None, gap=0.0) -> nuke.Node:
+    def buildContactSheet(self, nodes: list, message: str, xpos: float, ypos: float, roworder: str = None, colorder: str = None, titleLabel: bool = False, width: float = None, height: float = None, gap: float = 0.0) -> nuke.Node:
         '''
         Wraps nodes into a ContactSheet with a text label.
         Returns the label node.
@@ -739,7 +822,7 @@ class LightingDiagnostics():
 
         return text
 
-    def labelAndCleanTile(self, inputNode, message, xpos, ypos, color=None, box=None) -> nuke.Node:
+    def labelAndCleanTile(self, inputNode: nuke.Node, message: str, xpos: float, ypos: float, color: list = None, box: tuple = None) -> nuke.Node:
         '''
         Builds a Text2 label + Remove node for Channels section.
         '''
@@ -752,7 +835,7 @@ class LightingDiagnostics():
 
         return remove
 
-    def createDistortionBlock(self, inputNode, xpos, ypos, flip=False) -> nuke.Node:
+    def createDistortionBlock(self, inputNode: nuke.Node, xpos: float, ypos: float, flip: bool = False) -> nuke.Node:
         '''
         Builds the shot's lens distortion block.
         Returns the tail node (Crop).
@@ -784,7 +867,12 @@ class LightingDiagnostics():
     # ---------------------------------------------------------------------------- #
     #                            Per-pass custom setup                             #
     # ---------------------------------------------------------------------------- #
-    def addChannelsCustomSetup(self, inputNode, passName, xpos, ypos) -> nuke.Node:
+    def addChannelsCustomSetup(self, inputNode: nuke.Node, passName: str, xpos: float, ypos: float) -> nuke.Node:
+        '''
+        Adds the per-pass setup for a pass's tile in the Passes section:
+        envshd shows its holdout_shadow layer, ambient_occlusion gets a Histogram merged over a white Constant.
+        Returns the tail node, or inputNode unchanged for every other pass.
+        '''
         if passName == 'envshd':
             shuffle = nuke.nodes.Shuffle2(xpos=xpos, ypos=ypos + 100, inputs=[inputNode])
             shuffle.forceValidate()
@@ -805,7 +893,13 @@ class LightingDiagnostics():
             return merge
         return inputNode
 
-    def addSlapCompCustomSetup(self, inputNode, passName, xpos, ypos) -> nuke.Node:
+    def addSlapCompCustomSetup(self, inputNode: nuke.Node, passName: str, xpos: float, ypos: float) -> nuke.Node:
+        '''
+        Adds the per-pass setup for a pass's input to the Slap Comp, built upwards from ypos:
+        env_refl_occlu becomes a red-to-alpha holdout, ambient_occlusion a Histogram over white,
+        envshd its holdout_shadow layer inverted and graded.
+        Returns the tail node, or inputNode unchanged for every other pass.
+        '''
         if passName == 'env_refl_occlu':
             shuffle = nuke.nodes.Shuffle2(xpos=xpos, ypos=ypos, inputs=[inputNode])
             shuffle['mappings'].setValue([(-1, 'black', 'rgba.red'), (-1, 'black', 'rgba.green'), (-1, 'black', 'rgba.blue'), (0, 'rgba.red', 'rgba.alpha')])
@@ -846,27 +940,27 @@ class LightingDiagnostics():
     # ---------------------------------------------------------------------------- #
     #                               Section builders                               #
     # ---------------------------------------------------------------------------- #
-    def createLPEs(self, xpos, ypos) -> nuke.Node:
+    def createLPEs(self, xpos: float, ypos: float) -> nuke.Node:
         '''
         Builds the LPE section: brings in env/char/prop, merge them, extracts a labeled tile per 'C_' layer, and wraps everything in a contact sheet.
         Returns the contact sheet's label node.
         '''
-        passSpacing = 260
+        passSpacing = PASS_SPACING
         passXpos = xpos
         passBackdrops = []
+        lpePasses = [name for name, cfg in CG_PASSES.items() if cfg.get('lpe', True) and name in self.reads]
 
-        for passName in CG_PASSES:
-            if passName not in self.reads:
-                continue
+        for passName in lpePasses:
             readNode = self.reads[passName]
             readNode.setXYpos(passXpos, ypos)
+            self.movedReads.append(readNode)
             passBackdrops.append(self.makeBackdrop(
                 [readNode], '<center>' + passName, tile_color=READ_NODE_TILE_COLOR, z_order=-1.0, note_font_size=80.0, width=240.0, height=220.0
             ))
             passXpos += passSpacing
 
         mergeYpos = ypos + 300
-        mergeInputs = [self.reads[name] for name in CG_PASSES if name in self.reads]
+        mergeInputs = [self.reads[name] for name in lpePasses]
         if not mergeInputs:
             return None
 
@@ -897,7 +991,7 @@ class LightingDiagnostics():
 
         return contactSheetLabel
 
-    def createBalls(self, xpos, ypos) -> nuke.Node:
+    def createBalls(self, xpos: float, ypos: float) -> nuke.Node:
         '''
         Builds the Balls section
         Returns the label node.
@@ -925,6 +1019,7 @@ class LightingDiagnostics():
 
         plateNode = self.reads['plate']
         plateNode.setXYpos(xpos + 300, ypos)
+        self.movedReads.append(plateNode)
 
         ballBackdrop = self.makeBackdrop(
             [ballNode], '<center>balls', tile_color=READ_NODE_TILE_COLOR, z_order=-1.0, note_font_size=80.0, width=240.0, height=260.0
@@ -949,7 +1044,7 @@ class LightingDiagnostics():
 
         return text
 
-    def createVFXPasses(self, xpos, ypos) -> nuke.Node:
+    def createVFXPasses(self, xpos: float, ypos: float) -> nuke.Node:
         '''
         Builds the Passes section: Puzzle Matte tile, one tile per pass, combined into a contact sheet.
         Returns the label node.
@@ -957,15 +1052,9 @@ class LightingDiagnostics():
         tileYpos = ypos + 500
         sectionGap = 200.0
 
-        beforePuzzle = set(nuke.allNodes())
-        puzzleTile = self.createPuzzleMatteTile(xpos, ypos, tileYpos)
-        restXpos = int(max((_nodeRightEdge(n) for n in set(nuke.allNodes()) - beforePuzzle), default=xpos) + sectionGap)
-
-        beforeRest = set(nuke.allNodes())
-        restTiles = self.createVFXChannelsRestPasses(restXpos, ypos, tileYpos)
-        cgXpos = int(max((_nodeRightEdge(n) for n in set(nuke.allNodes()) - beforeRest), default=restXpos) + sectionGap)
-
-        cgTiles = self.createCGTile(cgXpos, ypos, tileYpos)
+        puzzleTile, puzzleNodes = self.buildSection(lambda: self.createPuzzleMatteTile(xpos, ypos, tileYpos), set(), sectionGap)
+        restTiles, restNodes = self.buildSection(lambda: self.createVFXChannelsRestPasses(xpos, ypos, tileYpos), puzzleNodes, sectionGap)
+        cgTiles, _ = self.buildSection(lambda: self.createCGTile(xpos, ypos, tileYpos), puzzleNodes | restNodes, sectionGap)
 
         tiles = [tile for tile in [puzzleTile] + cgTiles + restTiles if tile]
         return self.buildContactSheet(
@@ -980,7 +1069,7 @@ class LightingDiagnostics():
             gap=0.0
         )
 
-    def createCGPasses(self, xpos, ypos) -> nuke.Node:
+    def createCGPasses(self, xpos: float, ypos: float) -> nuke.Node:
         '''
         Builds CG's Passes section.
         Returns the label node.
@@ -988,11 +1077,8 @@ class LightingDiagnostics():
         tileYpos = ypos + 500
         sectionGap = 200.0
 
-        beforePuzzle = set(nuke.allNodes())
-        puzzleTile = self.createPuzzleMatteTile(xpos, ypos, tileYpos)
-        cgXpos = int(max((_nodeRightEdge(n) for n in set(nuke.allNodes()) - beforePuzzle), default=xpos) + sectionGap)
-
-        cgTiles = self.createCGTile(cgXpos, ypos, tileYpos)
+        puzzleTile, puzzleNodes = self.buildSection(lambda: self.createPuzzleMatteTile(xpos, ypos, tileYpos), set(), sectionGap)
+        cgTiles, _ = self.buildSection(lambda: self.createCGTile(xpos, ypos, tileYpos), puzzleNodes, sectionGap)
 
         tiles = [tile for tile in [puzzleTile] + cgTiles if tile]
         return self.buildContactSheet(
@@ -1007,7 +1093,7 @@ class LightingDiagnostics():
             gap=0.0
         )
 
-    def createVFXSlapComp(self, xpos, ypos) -> nuke.Node:
+    def createVFXSlapComp(self, xpos: float, ypos: float) -> nuke.Node:
         '''
         Builds the Slap Comp section.
         Returns the 'Slap Comp' label node.
@@ -1058,7 +1144,7 @@ class LightingDiagnostics():
             lastMergeXpos = (plateNode.xpos() + 150) if passName == 'env' else distorted.xpos()
             base = nuke.nodes.Merge2(xpos=lastMergeXpos, ypos=mergeYpos, inputs=[base, distorted])
             if passName in CG_PASSES:
-                operation = 'disjoint-over'
+                operation = CG_PASSES[passName].get('operation', 'disjoint-over')
             else:
                 operation = AUX_PASSES.get(passName, {}).get('operation', 'over')
             base['operation'].fromScript(operation)
@@ -1085,18 +1171,18 @@ class LightingDiagnostics():
         lastMergeXpos = firstNode.xpos()
         base = nuke.nodes.Merge2(xpos=lastMergeXpos, ypos=mergeYpos, inputs=[firstNode])
         base['maskChannelMask'].fromScript('none')
-        base['operation'].fromScript('disjoint-over')
+        base['operation'].fromScript(CG_PASSES[passNames[0]].get('operation', 'disjoint-over'))
 
         for passName in passNames[1:]:
             node = sourceNodes[passName]
             lastMergeXpos = node.xpos()
             base = nuke.nodes.Merge2(xpos=lastMergeXpos, ypos=mergeYpos, inputs=[base, node])
             base['maskChannelMask'].fromScript('none')
-            base['operation'].fromScript('disjoint-over')
+            base['operation'].fromScript(CG_PASSES[passName].get('operation', 'disjoint-over'))
 
         return self.styleTextLabel(nuke.nodes.Text2(xpos=lastMergeXpos + 200, ypos=mergeYpos, inputs=[base]), 'Slap Comp')
 
-    def createOracleVarianceMap(self, xpos, ypos) -> nuke.Node:
+    def createOracleVarianceMap(self, xpos: float, ypos: float) -> nuke.Node:
         '''
         Builds the Oracle Variance Map section: shuffles each cg pass's cputime channel
         into rgb and merges them, wrapped in a contact sheet. 
@@ -1160,6 +1246,12 @@ class LightingDiagnostics():
             nuke.nodes.Text2(xpos=mergeXpos, ypos=mergeYpos + 100, inputs=[statsSource]), 'Oracle Variance'
         )
 
+        for textNode in ((statsSource), (contactSheetLabel)):
+            if textNode is merge or 'enable_background' not in textNode.knobs():
+                continue
+            textNode['enable_background'].setValue(True)
+            textNode['background_color'].setValue([0.05, 0.05, 0.05, 0.2])
+
         backdropNodes = list(oracleReads.values()) + shuffles + [merge]
         if statsSource is not merge:
             backdropNodes.append(statsSource)
@@ -1171,7 +1263,7 @@ class LightingDiagnostics():
 
         return contactSheetLabel
 
-    def createOutput(self, tiles, message, xpos, ypos) -> nuke.Node:
+    def createOutput(self, tiles: list, message: str, xpos: float, ypos: float) -> nuke.Node:
         '''
         Builds the final contact sheet combining every section's output tile (Slap Comp, Balls, LPEs, Channels),
         then appends a WriteTank node below it for viewing.
@@ -1195,7 +1287,7 @@ class LightingDiagnostics():
     # ---------------------------------------------------------------------------- #
     #                           Section builder helpers                            #
     # ---------------------------------------------------------------------------- #
-    def createPuzzleMatteTile(self, xpos, ypos, tileYpos) -> nuke.Node:
+    def createPuzzleMatteTile(self, xpos: float, ypos: float, tileYpos: float) -> nuke.Node:
         '''
         Builds the Channels section's Puzzle Matte tile: fresh reads for each CG pass flagged
         puzzleMattes=True, each shuffled into its assigned PuzzleMatte_XX pair and merged together. 
@@ -1203,7 +1295,7 @@ class LightingDiagnostics():
         (puzzleMattes=True in CG_PASSES only means it's planned, not that it's on disk) won't be built.
         Returns the labeled, cleaned tile, or None if no pass has puzzle mattes available.
         '''
-        passSpacing = 260
+        passSpacing = PASS_SPACING
         puzzleXpos = xpos
         puzzleReads = {}
         puzzleBackdrops = {}
@@ -1266,6 +1358,20 @@ class LightingDiagnostics():
 
         sheetYpos = shuffleYpos + 300
         sheetXpos = self.centeredXpos(shuffles)
+        allMattesXpos = int(sheetXpos - 150)
+        allMattes = nuke.nodes.Merge2(xpos=allMattesXpos, ypos=sheetYpos - 24)
+        allMattes['operation'].fromScript('over')
+        for index, labeledShuffle in enumerate(shuffles):
+            allMattes.setInput(index if index < 2 else index + 1, labeledShuffle.input(0))
+        allMattesFormat = allMattes.format()
+        allMattesBox = (0.0, allMattesFormat.height() - 101.0, allMattesFormat.width(), allMattesFormat.height())
+        labeledAllMattes = self.styleTextLabel(
+            nuke.nodes.Text2(xpos=allMattesXpos, ypos=sheetYpos, inputs=[allMattes]), 'all_mattes', box=allMattesBox, xjustify='right'
+        )
+        labeledAllMattes['font_size'].setExpression('height * 0.1')
+        labeledAllMattes['global_font_scale'].setValue(2)
+        shuffles.append(labeledAllMattes)
+
         columns = math.ceil(math.sqrt(len(shuffles)))
         rows = math.ceil(len(shuffles) / columns)
         contactSheet = nuke.nodes.ContactSheet(xpos=sheetXpos, ypos=sheetYpos, inputs=shuffles)
@@ -1280,17 +1386,17 @@ class LightingDiagnostics():
         contactSheet['roworder'].fromScript('TopBottom')
 
         self.makeBackdrop(
-            keptBackdrops + shuffles,
+            keptBackdrops + shuffles[:-1],
             '<center>puzzle matte', tile_color=676934143, z_order=-2.0, note_font_size=80.0
         )
 
-        remove = nuke.nodes.Remove(xpos=sheetXpos, ypos=tileYpos, inputs=[contactSheet])
+        remove = nuke.nodes.Remove(xpos=sheetXpos, ypos=tileYpos+24, inputs=[contactSheet])
         remove['operation'].fromScript('keep')
         remove['channels'].fromScript('rgb')
         remove['channels2'].fromScript('alpha')
         return remove
 
-    def createVFXChannelsRestPasses(self, xpos, ypos, tileYpos) -> list:
+    def createVFXChannelsRestPasses(self, xpos: float, ypos: float, tileYpos: float) -> list:
         '''
         Builds a tile for every VFX pass found on disk.
         Returns the tiles list.
@@ -1305,6 +1411,7 @@ class LightingDiagnostics():
         for passName in restPasses:
             readNode = self.reads[passName]
             readNode.setXYpos(tileXpos, ypos)
+            self.movedReads.append(readNode)
 
             displayName = passName.replace('_', ' ').title()
             backdropLabel = AUX_PASSES.get(passName, {}).get('label', '<center>' + displayName)
@@ -1329,11 +1436,11 @@ class LightingDiagnostics():
 
         return tiles
 
-    def createCGTile(self, xpos, ypos, tileYpos) -> list:
+    def createCGTile(self, xpos: float, ypos: float, tileYpos: float) -> list:
         '''
         Builds the Passes section's cg reads.
         '''
-        passSpacing = 260
+        passSpacing = PASS_SPACING
         passXpos = xpos
         cgReads = {}
         passBackdrops = []
@@ -1369,17 +1476,36 @@ class LightingDiagnostics():
         self.cgTileNodes = tileNodes
         return tiles
 
+    def alignOutputTiles(self, tiles, ypos) -> list:
+        '''
+        Drops a Dot under each section's output tile on one shared y, so the final
+        contact sheet is fed from a straight horizontal rail.
+        '''
+        dots = []
+        for tile in tiles:
+            dot = nuke.nodes.Dot(ypos=ypos, inputs=[tile])
+            dot.setXpos(int(tile.xpos() + (tile.screenWidth() - dot.screenWidth()) / 2))
+            dots.append(dot)
+        return dots
 
 # ---------------------------------------------------------------------------- #
 #                                Button actions                                #
 # ---------------------------------------------------------------------------- #
-def _finishBuild(diag, tiles, message, outputX, outputY, existingNodes) -> LightingDiagnostics:
+def _finishBuild(diag: LightingDiagnostics, tiles: list, message: str, outputX: float, outputY: float, existingNodes: set) -> LightingDiagnostics:
+    '''
+    Builds the final contact sheet and WriteTank, then moves everything built in this run to the right of the nodes
+    that were already in the script.
+    '''
     diag.createOutput(tiles, message, outputX, outputY)
     _shiftBuildToAvoidOverlap(set(nuke.allNodes()) - existingNodes, existingNodes)
     return diag
 
 
-def vfxLightingDiagnostics(version=None) -> LightingDiagnostics:
+def vfxLightingDiagnostics(version: str = None) -> LightingDiagnostics:
+    '''
+    Builds the VFX diagnostics (Slap Comp, Balls, LPEs, Passes) for the given lighting version, or the latest one,
+    starting from where a new node would be placed in the DAG.
+    '''
     existingNodes = set(nuke.allNodes())
 
     temp_dot = nuke.createNode('Dot')
@@ -1396,12 +1522,11 @@ def vfxLightingDiagnostics(version=None) -> LightingDiagnostics:
     slapCompTile = diag.createVFXSlapComp(x, y - 1200)
     sectionGap = 400.0
     builtSoFar = set(nuke.allNodes()) - existingNodes
-    sectionX = int(max((_nodeRightEdge(n) for n in builtSoFar), default=x) + sectionGap)
-    beforeLPE = set(nuke.allNodes())
-    lpeTile = diag.createLPEs(sectionX, y - 500)
-    rawXpos = int(max((_nodeRightEdge(n) for n in set(nuke.allNodes()) - beforeLPE), default=sectionX) + sectionGap)
-    diag.attachUsageLabels(diag.createRawUsageBlock(rawXpos, y - 500))
-    ballsTile = diag.createBalls(sectionX + 600, y + 565)
+    # LPEs and balls are laid out relative to each other, so they shift as one section.
+    (lpeTile, ballsTile), _ = diag.buildSection(
+        lambda: (diag.createLPEs(x, y - 500), diag.createBalls(x + 600, y + 565)), builtSoFar, sectionGap
+    )
+    diag.attachUsageLabels()
 
     # Wrap all sections into a final contact sheet.
     builtSoFar = set(nuke.allNodes()) - existingNodes
@@ -1413,7 +1538,11 @@ def vfxLightingDiagnostics(version=None) -> LightingDiagnostics:
     return _finishBuild(diag, tiles, f'VFXLD {diag.loader.assetName}', outputX, outputY, existingNodes)
 
 
-def cgLightingDiagnostics(version=None) -> LightingDiagnostics:
+def cgLightingDiagnostics(version: str = None) -> LightingDiagnostics:
+    '''
+    Builds the CG diagnostics (Slap Comp, Oracle Variance, LPEs, Passes) for the given lighting version, or the latest one.
+    Unknown pass folders in that version are added to CG_PASSES first, without puzzle mattes, for the rest of the session.
+    '''
     existingNodes = set(nuke.allNodes())
 
     temp_dot = nuke.createNode('Dot')
@@ -1423,24 +1552,25 @@ def cgLightingDiagnostics(version=None) -> LightingDiagnostics:
     diag = LightingDiagnostics()
     if version:
         diag.loader.latest = version
+    for passName in diag.findExtraCGPasses():
+        CG_PASSES[passName] = {'puzzleMattes': False}
     diag.loadPasses(x, y, passFilter=set(CG_PASSES))
 
     channelsTile = diag.createCGPasses(x, y + 300)
     slapCompTile = diag.createCGSlapComp()
     sectionGap = 400.0
     builtSoFar = set(nuke.allNodes()) - existingNodes
-    sectionX = int(max((_nodeRightEdge(n) for n in builtSoFar), default=x) + sectionGap)
-    beforeLPE = set(nuke.allNodes())
-    lpeTile = diag.createLPEs(sectionX, y - 400)
-    rawXpos = int(max((_nodeRightEdge(n) for n in set(nuke.allNodes()) - beforeLPE), default=sectionX) + sectionGap)
-    diag.attachUsageLabels(diag.createRawUsageBlock(rawXpos, y - 400))
-    oracleTile = diag.createOracleVarianceMap(sectionX, y + 600)
+    lpeTile, lpeNodes = diag.buildSection(lambda: diag.createLPEs(x, y + 300), builtSoFar, sectionGap)
+    diag.attachUsageLabels()
+    oracleTile, _ = diag.buildSection(lambda: diag.createOracleVarianceMap(x, y + 300), builtSoFar | lpeNodes, sectionGap)
+
+    tiles = [tile for tile in [slapCompTile, oracleTile, lpeTile, channelsTile] if tile]
+    railY = max(t.ypos() for t in tiles) + 150
+    tiles = diag.alignOutputTiles(tiles, railY)
 
     builtSoFar = set(nuke.allNodes()) - existingNodes
     outputX = int(max((_nodeRightEdge(n) for n in builtSoFar), default=x) + sectionGap)
-    outputY = y + 1100
-
-    tiles = [tile for tile in [slapCompTile, oracleTile, lpeTile, channelsTile] if tile]
+    outputY = railY + 200
     return _finishBuild(diag, tiles, f'CGLD {diag.loader.assetName}', outputX, outputY, existingNodes)
 
 
@@ -1448,13 +1578,16 @@ def cgLightingDiagnostics(version=None) -> LightingDiagnostics:
 #                                      UI                                      #
 # ---------------------------------------------------------------------------- #
 class LightingDiagnosticsUI(QtWidgets.QWidget):
-    def __init__(self, parent=None):
+    '''
+    Panel with the lighting version menu (Lock to Latest, Refresh) and the Update Lighting, VFX and CG buttons.
+    '''
+    def __init__(self, parent: QtWidgets.QWidget = None) -> None:
         QtWidgets.QWidget.__init__(self, parent)
         self.loader = Loader()
         self.setWindowFlags(QtCore.Qt.WindowStaysOnTopHint)
         self.makeUI()
 
-    def onLockVersionToggled(self, checked):
+    def onLockVersionToggled(self, checked: bool) -> None:
         '''
         When locked, greys out every version except the latest (index 0) so it can't be selected.
         '''
@@ -1464,7 +1597,10 @@ class LightingDiagnosticsUI(QtWidgets.QWidget):
         if checked:
             self.versionMenu.setCurrentIndex(0)
 
-    def onRefreshVersions(self):
+    def onRefreshVersions(self) -> None:
+        '''
+        Re-lists the versions on disk, keeps the current selection if unlocked and it still exists, and reapplies the lock.
+        '''
         currentSelection = self.versionMenu.currentText()
         self.loader.refreshVersions()
         self.versionMenu.clear()
@@ -1473,7 +1609,10 @@ class LightingDiagnosticsUI(QtWidgets.QWidget):
             self.versionMenu.setCurrentText(currentSelection)
         self.onLockVersionToggled(self.lockVersionCheckbox.isChecked())
 
-    def makeUI(self):
+    def makeUI(self) -> None:
+        '''
+        Creates the version row and the three buttons, which build or update using the selected version.
+        '''
         self.layout = QtWidgets.QVBoxLayout()
         self.setWindowTitle("Lighting Diagnostics")
         self.setObjectName("LightingDiagnosticsUI")
@@ -1514,7 +1653,10 @@ class LightingDiagnosticsUI(QtWidgets.QWidget):
         self.layout.setAlignment(QtCore.Qt.AlignTop)
 
 
-def lightingDiagnosticsUI():
+def lightingDiagnosticsUI() -> None:
+    '''
+    Opens the Lighting Diagnostics panel in the Properties pane and sets the root format to PROJECT_FORMAT.
+    '''
     nuke.LightingDiagnosticsUI = LightingDiagnosticsUI
     pane = nuke.getPaneFor('Properties.1')
     panels.registerWidgetAsPanel('nuke.LightingDiagnosticsUI', 'Lighting Diagnostics', 'ala.lightingDiagnosticsUI', True).addToPane(pane)
@@ -1524,7 +1666,10 @@ def lightingDiagnosticsUI():
         nuke.alert("Unable to set format to " + PROJECT_FORMAT.name() + "." + str(e))
 
 
-def lightingDiagnostics():
+def lightingDiagnostics() -> None:
+    '''
+    Menu entry point. Opens the panel if there is a ShotGrid entity context, otherwise shows an alert.
+    '''
     if sgtk.platform.current_engine().context.entity:
         try:
             lightingDiagnosticsUI()
@@ -1535,3 +1680,6 @@ def lightingDiagnostics():
             nuke.alert("Unable to open diagnostics." + str(e))
     else:
         nuke.alert("Unable to open diagnostics. Make sure you're in a Shotgrid context first!")
+
+if __name__ == '__main__':
+    lightingDiagnostics()

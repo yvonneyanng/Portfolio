@@ -1,3 +1,8 @@
+'''
+Headless comp update for one shot, run on the farm by the Comp Updater. Versions up the submitter's latest comp workfile,
+points its lighting Reads and cameras at the latest versions, saves it, and sends its WriteTank to the farm for review.
+'''
+
 import os
 from optparse import OptionParser
 
@@ -12,7 +17,11 @@ import compBuilderKarma
 from nuke_pipeline import artist_api
 
 
-def main():
+def main() -> None:
+    '''
+    Parses -s/--shot, --preview and --no-sg-upload, then runs the update for the CREWNAME artist's workfile and prints
+    what changed. The WriteTank is tagged as comp_output and the script is saved again after submitting.
+    '''
     usage = 'update_comp.py usage:\n\n'
     usage += '-s --shot shot_code eg: vfx01_120 (required)\n'
     usage += '--preview print the farm job instead of sending it\n'
@@ -53,7 +62,7 @@ def main():
     loader.updateLighting(loader.latest)
     print_read_updates(before, get_read_paths())
 
-    print_camera_update(compUpdater.update_camera(opts.shot))
+    print_camera_updates(compUpdater.update_cameras(opts.shot))
 
     nuke.scriptSave(nuke.root().name())
     print("Saved:", nuke.root().name())
@@ -70,7 +79,11 @@ def main():
     nuke.scriptSave(nuke.root().name())
 
 
-def find_comp_task(shot):
+def find_comp_task(shot: str) -> dict:
+    '''
+    Finds the shot's comp task (step comp, task comp) in the current project.
+    Raises RuntimeError if there isn't one.
+    '''
     sg = shotgun_utils.get_tk().shotgun
     project_id = shotgun_utils.get_project_id()
 
@@ -91,7 +104,10 @@ def find_comp_task(shot):
     return task
 
 
-def bootstrap_engine(task):
+def bootstrap_engine(task: dict) -> sgtk.platform.Engine:
+    '''
+    Returns the running Toolkit engine, or bootstraps tk-nuke in the task's context if none is running.
+    '''
     engine = sgtk.platform.current_engine()
     if engine:
         print("Engine already running: %s" % engine)
@@ -100,7 +116,12 @@ def bootstrap_engine(task):
     return auth.bootstrap_engine_from_entity(task, "tk-nuke")
 
 
-def launch_review_farm_job(write_node, frames, sg_upload=True, preview=False):
+def launch_review_farm_job(write_node: nuke.Node, frames: str, sg_upload: bool = True, preview: bool = False) -> int:
+    '''
+    Switches the WriteTank from a linear or default linear colorspace to scene_linear, then sends it to the farm in batches of 10.
+    With preview, prints the job instead of sending it.
+    Returns the Tractor job id, or 0 if nothing was sent.
+    '''
     colorspace = write_node.knob("colorspace").value()
     if colorspace in ("linear", "default (linear)", "default (scene_linear)"):
         write_node.knob("colorspace").setValue("scene_linear")
@@ -109,11 +130,17 @@ def launch_review_farm_job(write_node, frames, sg_upload=True, preview=False):
     return artist_api.farm_render(write_node.name(), frames=frames, batch_size=10, sg_upload=sg_upload, preview=preview)
 
 
-def get_read_paths():
+def get_read_paths() -> dict:
+    '''
+    Returns {readName: filePath} for every top-level Read node.
+    '''
     return {node.name(): node['file'].value() for node in nuke.allNodes('Read')}
 
 
-def print_read_updates(before, after):
+def print_read_updates(before: dict, after: dict) -> None:
+    '''
+    Prints each Read as updated (old -> new path) or unchanged, comparing two get_read_paths results.
+    '''
     print("Read nodes:")
     for name, old_path in before.items():
         new_path = after.get(name)
@@ -123,16 +150,19 @@ def print_read_updates(before, after):
             print("  unchanged %s: %s" % (name, old_path))
 
 
-def print_camera_update(update):
-    if not update:
+def print_camera_updates(updates: list) -> None:
+    '''
+    Prints each camera from compUpdater.update_cameras as updated or unchanged, or that none were found.
+    '''
+    if not updates:
         print("Camera node: none found for this shot")
         return
 
-    name, old_path, new_path = update
-    if new_path != old_path:
-        print("Camera node: updated %s: %s -> %s" % (name, old_path, new_path))
-    else:
-        print("Camera node: unchanged %s: %s" % (name, old_path))
+    for name, old_path, new_path in updates:
+        if new_path != old_path:
+            print("Camera node: updated %s: %s -> %s" % (name, old_path, new_path))
+        else:
+            print("Camera node: unchanged %s: %s" % (name, old_path))
 
 
 if __name__ == "__main__":

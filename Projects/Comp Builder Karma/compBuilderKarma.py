@@ -74,6 +74,7 @@ else:
 import sgtk
 import shotgun_utils
 from turret import resolver
+from nuke_pipeline import grade_mattes
 
 projectCode = str(shotgun_utils.get_project_code())
 
@@ -82,7 +83,9 @@ projectCode = str(shotgun_utils.get_project_code())
 # lane: which lane this pass belongs to, main or secondary
 # raw: whether this pass needs to pull in the _raw render data
 # puzzleMattes: whether this pass needs to pull in puzzle mattes
+# lightGroups: set False to skip the light-group breakout for this pass (defaults to True)
 # operation/mix/indicators: for secondary passes, how it merges onto the plate 
+# TODO: MOVE THESE TO SOMEWHERE ELSE, LIKE A CONFIG FILE, SO THEY CAN BE MODIFIED PER PROJECT, AND NOT HARD-CODED IN THE SCRIPT
 PASS_CONFIG = {
     'char':              {'label': 'CHAR',   'lane': 'main', 'raw': True, 'puzzleMattes': True},
     'char01':            {'label': 'CHAR 01',   'lane': 'main', 'raw': True, 'puzzleMattes': True},
@@ -91,14 +94,18 @@ PASS_CONFIG = {
     'char04':            {'label': 'CHAR 04',   'lane': 'main', 'raw': True, 'puzzleMattes': True},
     'monster':           {'label': 'MONSTER',   'lane': 'main', 'raw': True, 'puzzleMattes': True},
     'prop':              {'label': 'PROPS',  'lane': 'main', 'raw': True, 'puzzleMattes': True},
+    'set':               {'label': 'SET',    'lane': 'main', 'puzzleMattes': True},
     'env':               {'label': 'ENV',    'lane': 'main', 'raw': True, 'puzzleMattes': True},
     'fx':                {'label': 'FX',     'lane': 'main', 'raw': True},
     'fog':               {'label': 'FOG',    'lane': 'main', 'raw': True},
+    'bg':                {'label': 'BG',    'lane': 'main', 'operation': 'under', 'lightGroups': False},
+    'sky':               {'label': 'SKY',    'lane': 'main', 'operation': 'under', 'lightGroups': False},
     'volume':            {'label': 'VOLUME', 'lane': 'main', 'raw': True},
     'envshd':            {'label': 'SHADOW', 'lane': 'secondary', 'operation': 'multiply'},
     'ambient_occlusion': {'label': 'AO',     'lane': 'secondary', 'operation': 'multiply', 'mix': 0.655, 'indicators': 16.0},
     'env_refl_occlu':    {'label': 'REFL O', 'lane': 'secondary', 'operation': None},
     'env_reflection':    {'label': 'REFL',   'lane': 'secondary', 'operation': 'screen', 'mix': 0.5, 'indicators': 16.0},
+    'eyes':              {'label': 'EYES',    'lane': 'main', 'operation': 'plus'},
 }
 PASS_ORDER = [(passName, cfg['label']) for passName, cfg in PASS_CONFIG.items()]
 
@@ -114,7 +121,10 @@ if PROJECT_FORMAT is None:
 _SEQUENCE_FRAME_RE = re.compile(r'\.\d+\.[^./]+$')
 
 
-def _registerProjectFormat(detectedFormat) -> "nuke.Format":
+def _registerProjectFormat(detectedFormat: nuke.Format) -> "nuke.Format":
+    '''
+    Returns an existing format with the same width, height and pixel aspect, or registers a new project_<W>x<H> format.
+    '''
     width, height = detectedFormat.width(), detectedFormat.height()
     pixelAspect = detectedFormat.pixelAspect()
     existing = next(
@@ -130,7 +140,14 @@ def _registerProjectFormat(detectedFormat) -> "nuke.Format":
 
 
 class Loader():
-    def __init__(self):
+    '''
+    The comp builder. Finds the shot's lighting renders on disk from the Toolkit context (lighting/renders, or lighting/review
+    if that is empty), lists the versions newest first, sets and locks the root frame range from ShotGrid,
+    and holds the button actions: construct the comp, update lighting, bring in new passes and import the camera.
+    isContext stays False if there is no shot context or no render versions.
+    '''
+    def __init__(self) -> None:
+        self.adjustBackdrops = {}
         self.shotPath = ""
         self.publishes = ""
         self.versions = ""
@@ -170,12 +187,18 @@ class Loader():
         else:
             return
 
-    def get_sg_frame_range(self, shotId):
+    def get_sg_frame_range(self, shotId: int) -> tuple:
+        '''
+        Returns the shot's (sg_head_in, sg_tail_out) from ShotGrid.
+        '''
         head_in = self.tk.shotgun.find_one('Shot', [['id', 'is', shotId]], ['sg_head_in'])['sg_head_in']
         tail_out = self.tk.shotgun.find_one('Shot', [['id', 'is', shotId]], ['sg_tail_out'])['sg_tail_out']
         return head_in, tail_out
 
     def refreshVersions(self) -> None:
+        '''
+        Re-lists the version folders on disk and updates versions and latest, if any are found.
+        '''
         if not self.isContext:
             return
         versions = sorted((p.name for p in Path(self.publishes).iterdir() if p.is_dir()), reverse=True)
@@ -186,13 +209,13 @@ class Loader():
     # ---------------------------------------------------------------------------- #
     #                              Read node creation                              #
     # ---------------------------------------------------------------------------- #
-    def get_padding(self, seqNumbers) -> str:
+    def get_padding(self, seqNumbers: str) -> str:
         '''
         Get correct number of padding for image sequence
         '''
         return '#' * len(seqNumbers)
 
-    def listSequenceFiles(self, directory) -> list:
+    def listSequenceFiles(self, directory: str) -> list:
         '''
         List all files in a directory that match the image sequence pattern.
         '''
@@ -202,7 +225,7 @@ class Loader():
             if os.path.isfile(os.path.join(directory, f)) and _SEQUENCE_FRAME_RE.search(f)
         ]
 
-    def createSeqPath(self, imageSequenceFolder, files=None) -> tuple[str, str]:
+    def createSeqPath(self, imageSequenceFolder: str, files: list = None) -> tuple[str, str]:
         '''
         Create a nuke image sequence path with proper padding count
         '''
@@ -225,7 +248,12 @@ class Loader():
             return imageSequencePath, unpaddedImageSequencePath
         return None, None
 
-    def populateReadNode(self, imageSequencePath, readNode=None, files=None, lockFormat=False) -> nuke.Node:
+    def populateReadNode(self, imageSequencePath: str, readNode: nuke.Node = None, files: list = None, lockFormat: bool = False) -> nuke.Node:
+        '''
+        Points a Read at the sequence and sets its frame range from the first and last files on disk,
+        with on_error set to nearest frame. Creates a new Read if readNode isn't given.
+        With lockFormat, the Read's resolution becomes PROJECT_FORMAT and the root format.
+        '''
         global PROJECT_FORMAT
         if files is None:
             imageSequenceFolder = os.path.split(imageSequencePath)[0]
@@ -250,7 +278,11 @@ class Loader():
 
         return readNode
 
-    def loadSequence(self, directory, lockFormat=False) -> nuke.Node:
+    def loadSequence(self, directory: str, lockFormat: bool = False) -> nuke.Node:
+        '''
+        Creates a Read for the sequence in directory, preferring the denoised files.
+        Returns None, with a warning, if there are no frames.
+        '''
         files = self.listSequenceFiles(directory)
         path, _ = self.createSeqPath(directory, files)
         if not path:
@@ -259,7 +291,12 @@ class Loader():
             node = self.populateReadNode(path, files=files, lockFormat=lockFormat)
             return node
 
-    def findExistingReadForPass(self, directory) -> nuke.Node:
+    def findExistingReadForPass(self, directory: str) -> nuke.Node:
+        '''
+        Finds the Read in the script that reads this pass at any version, by building every path the pass's
+        Toolkit template can produce with the version left open and matching Read file paths against them.
+        Returns None if there is no match.
+        '''
         path, unpaddedPath = self.createSeqPath(directory)
         if not path:
             return None
@@ -276,7 +313,11 @@ class Loader():
                 return node
         return None
 
-    def updateSequence(self, directory) -> nuke.Node:
+    def updateSequence(self, directory: str) -> nuke.Node:
+        '''
+        Points the existing Read for this pass at the sequence in directory.
+        Returns that Read, or None if there are no frames or no matching Read.
+        '''
         path, unpaddedPath = self.createSeqPath(directory)
         if not path:
             nuke.warning('No EXR detected for' + directory)
@@ -289,7 +330,7 @@ class Loader():
     # ---------------------------------------------------------------------------- #
     #                              UI button actions                               #
     # ---------------------------------------------------------------------------- #
-    def constructComp(self, version) -> nuke.Node:
+    def constructComp(self, version: str) -> nuke.Node:
         '''
         Builds the comp, including four main sections: pass build, lens treatment, output write, and viewer.
         '''
@@ -347,12 +388,23 @@ class Loader():
         node_Crop_1['reformat'].setValue(True)
         node_Crop_1['crop'].setValue(False)
 
+        node_GradeMattes_1 = nuke.nodes.GradeMattes(xpos=outputXpos, ypos=outputYpos+100, inputs=[node_Crop_1])
+        grade_mattes.build(node_GradeMattes_1)
+
         #node_WriteTank_1
-        node_WriteTank_1 = nuke.nodes.WriteTank(xpos=outputXpos, ypos=outputYpos+100, inputs=[node_Crop_1])
+        node_WriteTank_1 = nuke.nodes.WriteTank(xpos=outputXpos, ypos=outputYpos+150, inputs=[node_GradeMattes_1])
         node_WriteTank_1['tank_channel'].fromScript('output')
+        node_WriteTank_1['channels'].fromScript('all')
+        self.tagPassNode(node_WriteTank_1, None, None, role='comp_output')
+
+        node_LayerContactSheet_1 = nuke.nodes.LayerContactSheet(xpos=outputXpos+150, ypos=outputYpos+167, inputs=[node_WriteTank_1])
+        node_LayerContactSheet_1['width'].setValue(6000)
+        node_LayerContactSheet_1['height'].setValue(2000)
+        node_LayerContactSheet_1['autodims'].setValue(True)
+        node_LayerContactSheet_1['showLayerNames'].setValue(True)
 
         self.makeBackdrop(
-            [node_Remove_1, node_Crop_1, node_WriteTank_1],
+            [node_Remove_1, node_Crop_1, node_GradeMattes_1, node_WriteTank_1],
             'OUTPUT',
             tile_color=255
         )
@@ -365,7 +417,7 @@ class Loader():
 
         return node_WriteTank_1
 
-    def updateLighting(self, version) -> None:
+    def updateLighting(self, version: str) -> None:
         '''
         Repoints every existing Read node in the script that belongs to a lighting pass to the given
         version. Only updates existing nodes, it doesn't restructure the graph.
@@ -442,7 +494,12 @@ class Loader():
         if nuke.ask(prompt):
             self.insertNewPasses(version, [passName])
 
-    def loadCamera(self):
+    def loadCamera(self) -> nuke.Node:
+        '''
+        Resolves the shot's latest layout camera through Turret and creates a Camera node for it:
+        the USD publish first (Camera4), then the Alembic publish (Camera2).
+        Returns the camera, or None with a warning if neither publish exists.
+        '''
         temp_Dot = nuke.createNode('Dot')
         x = temp_Dot.xpos()
         y = temp_Dot.ypos()
@@ -454,7 +511,7 @@ class Loader():
         usdQuery = "tank:/" + projectCode + "/maya_publish_shot_asset_cache_usd" + querySuffix.format(shot, sequence, shot)
         alembicQuery = "tank:/" + projectCode + "/maya_publish_shot_asset_cache_alembic" + querySuffix.format(shot, sequence, shot)
 
-        def resolveFilepath(query):
+        def resolveFilepath(query: str) -> str:
             try:
                 path = resolver.uri_to_filepath(query)
             except Exception as e:
@@ -462,7 +519,7 @@ class Loader():
                 return None
             return path if path and os.path.exists(path) else None
         
-        def createUsdCameraNode(path):
+        def createUsdCameraNode(path: str) -> nuke.Node:
             camera = nuke.nodes.Camera4()
             camera['import_enabled'].setValue(True)
             camera['file'].setValue(path)
@@ -472,7 +529,7 @@ class Loader():
             camera.setYpos(y)
             return camera
         
-        def createAlembicCameraNode(path):
+        def createAlembicCameraNode(path: str) -> nuke.Node:
             camera = nuke.nodes.Camera2(read_from_file_link = True, file = path)
             camera.setXpos(x)
             camera.setYpos(y)
@@ -495,7 +552,11 @@ class Loader():
     # ---------------------------------------------------------------------------- #
     #                           Comp build orchestration                           #
     # ---------------------------------------------------------------------------- #
-    def getPassFns(self, mergeYpos) -> dict:
+    def getPassFns(self, mergeYpos: float) -> dict:
+        '''
+        Maps each pass that has a custom setup to the create<Name>Pass function that builds it.
+        Passes not in here use buildDefaultPassBlock.
+        '''
         return {
             'envshd': lambda readNode, inputNode, xpos, ypos, columnLabel, distortionBackdrop, rawDataNodes: self.createShadowPass(readNode, inputNode, xpos, ypos, mergeYpos, columnLabel, distortionBackdrop, rawDataNodes=rawDataNodes),
             'ambient_occlusion': lambda readNode, inputNode, xpos, ypos, columnLabel, distortionBackdrop, rawDataNodes: self.createAoPass(readNode, inputNode, xpos, ypos, mergeYpos, columnLabel, distortionBackdrop, rawDataNodes=rawDataNodes),
@@ -503,7 +564,7 @@ class Loader():
             'env_reflection': lambda readNode, inputNode, xpos, ypos, columnLabel, distortionBackdrop, rawDataNodes: self.createReflPass(readNode, inputNode, xpos, ypos, mergeYpos, columnLabel, distortionBackdrop, rawDataNodes=rawDataNodes),
         }
 
-    def dispatchPass(self, version, passName, columnLabel, xpos, ypos, mergeYpos, passFns, lockFormat=False, puzzleMatteStart=None, buildDistortion=True) -> nuke.Node:
+    def dispatchPass(self, version: str, passName: str, columnLabel: str, xpos: float, ypos: float, mergeYpos: float, passFns: dict, lockFormat: bool = False, puzzleMatteStart: int = None, buildDistortion: bool = True) -> nuke.Node:
         '''
         Dispatches the pass build to either a custom setup function or the default pass block builder.
         Returns the pass's column tail, or None if it isn't on disk.
@@ -518,7 +579,7 @@ class Loader():
         else: # For passes that have no custom setup.
             return self.buildDefaultPassBlock(version, passName, columnLabel, xpos, ypos, mergeYpos, lockFormat=lockFormat, puzzleMatteStart=puzzleMatteStart, buildDistortion=buildDistortion)
 
-    def buildColumnFrontHalf(self, version, passName, xpos, ypos, lockFormat=False, buildDistortion=True) -> tuple:
+    def buildColumnFrontHalf(self, version: str, passName: str, xpos: float, ypos: float, lockFormat: bool = False, buildDistortion: bool = True) -> tuple:
         '''
         Builds the Read node, optional finalBalance (main lane only), optional raw render data, and the
         distortion block. The distortion block is skipped there's no plate  in the build to match with.
@@ -531,7 +592,7 @@ class Loader():
         if not readNode:
             return None
         readNode.setXYpos(xpos, ypos - 100)
-        self.tagPassNode(readNode, passName, PASS_CONFIG.get(passName, {}).get('lane'), role='column')
+        self.tagPassNode(readNode, passName, PASS_CONFIG.get(passName, {}).get('lane', 'main'), role='column')
 
         layerContactSheet = nuke.nodes.LayerContactSheet(xpos=xpos+150, ypos=ypos-65, inputs=[readNode])
         layerContactSheet['showLayerNames'].setValue(True)
@@ -550,33 +611,81 @@ class Loader():
             distortionTail, distortionBackdrop = distortionInput, None
         return readNode, distortionTail, distortionBackdrop, rawDataNodes
 
-    def connectMainPasses(self, columnTails, mergeYpos) -> nuke.Node:
+    def connectMainPasses(self, columnTails: dict, mergeYpos: float) -> nuke.Node:
         '''
-        Chains the main-lane passes together via disjoint-over merges. 
-        Returns the final link, or None if no main-lane pass was built.
+        Chains the main lane passes in PASS_CONFIG order (passes not in PASS_CONFIG after them, sorted),
+        each through mergePass with premult, using the operation from PASS_CONFIG or disjoint-over.
+        All merges sit at one height, below the tallest light group ADJUST block, and the ADJUST backdrops are resized to meet them.
+        Returns the last merge, or None if no main lane pass was built.
         '''
-        mainNames = [name for name, cfg in PASS_CONFIG.items() if cfg.get('lane') == 'main' and name in columnTails]
+        mainNames = [
+            name for name, cfg in PASS_CONFIG.items()
+            if cfg.get('lane') == 'main' and name in columnTails
+        ] + sorted(name for name in columnTails if name not in PASS_CONFIG)
+
         if not mainNames:
             return None
-        chainTail = None
+
+        tallestMergeYpos = mergeYpos
+
+        # First loop: find the deepest required merge height
         for passName in mainNames:
             tail = columnTails[passName]
-            chainTail = self.mergePass(chainTail, tail, tail.xpos(), mergeYpos, operation='disjoint-over', label='DISJ OVER', passName=passName, premult=True)
-            self.resizeAdjustBackdrop(passName, mergeYpos - 100)
-        return chainTail
 
-    def connectSecondaryPasses(self, plateNode, columnTails, mergeYpos) -> nuke.Node:
+            if 'adjust_height' not in tail.knobs():
+                continue
+
+            adjustBackdrop = self.adjustBackdrops.get(passName)
+
+            if adjustBackdrop:
+                tallestMergeYpos = max(
+                    tallestMergeYpos,
+                    int(adjustBackdrop.ypos() +
+                        tail['adjust_height'].value() + 100)
+                )
+
+        # Second pass: build all merges at the same height
+        chainTail = None
+
+        for passName in mainNames:
+            tail = columnTails[passName]
+
+            operation = PASS_CONFIG.get(passName, {}).get('operation') or 'disjoint-over'
+            label = operation.upper().replace('DISJOINT-', 'DISJ ')
+
+            if passName == 'bg':
+                operation = 'under'
+                label = 'UNDER'
+
+            chainTail = self.mergePass(
+                chainTail,
+                tail,
+                tail.xpos(),
+                tallestMergeYpos,
+                operation=operation,
+                label=label,
+                passName=passName,
+                premult=True
+            )
+
+            self.resizeAdjustBackdrop(
+                passName,
+                tallestMergeYpos - 100
+            )
+
+        return chainTail
+    
+    def connectSecondaryPasses(self, plateNode: nuke.Node, columnTails: dict, mergeYpos: float) -> nuke.Node:
         '''
         Taps the secondary lane passes onto the plate one at a time, stacked top to bottom at same x-pos as the plate. 
         A Dot is placed at each pass's own column x-pos and the tap's y-pos.
         Returns the final link, or None if no secondary lane pass was built.
         '''
         knownSecondary = [name for name, cfg in PASS_CONFIG.items() if cfg.get('lane') == 'secondary' and name in columnTails]
-        unknown = sorted(name for name in columnTails if name not in PASS_CONFIG)
         spineXpos = plateNode.xpos()
         tail = plateNode
         tapYpos = mergeYpos
-        for passName in knownSecondary + unknown:
+        for passName in knownSecondary:
             cfg = PASS_CONFIG.get(passName, {})
             columnTail = columnTails[passName]
             elbowDot = nuke.nodes.Dot(xpos=columnTail.xpos()+34, ypos=tapYpos, inputs=[columnTail])
@@ -610,7 +719,7 @@ class Loader():
             tapYpos += SECONDARY_TAP_SPACING
         return tail
 
-    def buildPasses(self, version, startXpos, startYpos) -> dict:
+    def buildPasses(self, version: str, startXpos: float, startYpos: float) -> dict:
         '''
         Builds every pass's column, then wires the two lanes together:
         1. Main lane's columns (left of the plate)
@@ -647,7 +756,7 @@ class Loader():
         secondaryPassOrder = [(name, cfg['label']) for name, cfg in PASS_CONFIG.items() if cfg.get('lane') == 'secondary']
 
         extraPasses = self.findExtraPasses(version)
-        secondaryPassOrder += [(p, p.upper()) for p in extraPasses]
+        mainPassOrder += [(p, p.upper()) for p in extraPasses]
 
         # MAIN PASS COLUMNS (left of the plate)
         for passName, columnLabel in mainPassOrder:
@@ -680,18 +789,27 @@ class Loader():
         plateLoaded = plateNode is not None
         plateYpos = int(round(btyBackdrop.ypos() + btyBackdrop['bdheight'].value() + 150)) if btyBackdrop else startYpos
 
+        node_Reformat_input = None
+
         if plateLoaded:
             plateNode.setXYpos(xpos, plateYpos)
             plateNode['colorspace'].fromScript('scene_linear')
             plateNode['out_colorspace'].fromScript('ACEScg')
+            node_Reformat_input = plateNode
         else:
             # full-CG shots have no plate on disk so build with constant node instead
             plateNode = nuke.nodes.Constant(xpos=xpos, ypos=plateYpos, inputs=[])
             plateNode['color'].setValue(0.0)
             plateNode['format'].setValue(PROJECT_FORMAT)
 
-        #node_Reformat_1 (plate)
-        node_Reformat_1 = nuke.nodes.Reformat(xpos=xpos, ypos=plateYpos+120, inputs=[plateNode])
+            # node_Expression_1
+            node_Expression_1 = nuke.nodes.Expression(xpos=xpos, ypos=plateYpos+85, inputs=[plateNode])
+            node_Expression_1['expr3'].setValue('1')
+
+            node_Reformat_input = node_Expression_1
+
+        # node_Reformat_1 (plate)
+        node_Reformat_1 = nuke.nodes.Reformat(xpos=xpos, ypos=plateYpos+120, inputs=[node_Reformat_input])
         node_Reformat_1['format'].setValue(PROJECT_FORMAT)
         node_Reformat_1['resize'].fromScript('none')
         node_Reformat_1['pbb'].setValue(True)
@@ -721,7 +839,7 @@ class Loader():
         '''
         WIRING: secondary lane taps the plate directly, main lane chains separately, then the two lanes merge together once at the end (CG OVER).
         '''
-        secondaryTapCount = sum(1 for name in columnTails if PASS_CONFIG.get(name, {}).get('lane') != 'main')
+        secondaryTapCount = sum(1 for name in columnTails if PASS_CONFIG.get(name, {}).get('lane', 'main') != 'main')
         spineEndYpos = mergeYpos + SECONDARY_TAP_SPACING * secondaryTapCount
         mainLaneYpos = spineEndYpos + 300
 
@@ -740,7 +858,7 @@ class Loader():
         tailNodes['mergeTail'] = mergeTail
         return tailNodes
 
-    def findExtraPasses(self, version) -> list:
+    def findExtraPasses(self, version: str) -> list:
         '''
         Finds any pass folders on disk for the given version that aren't part of PASS_ORDER.
         '''
@@ -753,7 +871,7 @@ class Loader():
             if p not in knownPassFolders and '_raw' not in p and os.path.isdir(os.path.join(versionDir, p))
         )
 
-    def buildDefaultPassBlock(self, version, passName, columnLabel, xpos, ypos, mergeYpos, lockFormat=False, puzzleMatteStart=None, buildDistortion=True) -> nuke.Node:
+    def buildDefaultPassBlock(self, version: str, passName: str, columnLabel: str, xpos: float, ypos: float, mergeYpos: float, lockFormat: bool = False, puzzleMatteStart: int = None, buildDistortion: bool = True) -> nuke.Node:
         '''
         Builds the default pass block (front half, no custom back half) for a pass with no custom
         setup. If puzzleMatteStart is given, also builds the puzlle matte block.
@@ -772,7 +890,7 @@ class Loader():
             self.createPuzzleMattes(readNode, passName, columnBackdrop.xpos()-50, columnBackdrop.ypos(), puzzleMatteStart)
         return tail
 
-    def insertNewPasses(self, version, passNames) -> None:
+    def insertNewPasses(self, version: str, passNames: list) -> None:
         '''
         Builds and splices one new pass into the comp:
         1. bty: place above plate, unwired, done.
@@ -809,7 +927,7 @@ class Loader():
                         btyBackdrop.setYpos(int(round(btyBackdrop.ypos() + deltaY)))
                 continue
 
-            lane = PASS_CONFIG.get(passName, {}).get('lane', 'secondary')
+            lane = PASS_CONFIG.get(passName, {}).get('lane', 'main')
             if lane == 'secondary':
                 nuke.message(passName + ' is a secondary pass. Please build a new comp template with Build Output Nodes.')
                 continue
@@ -881,7 +999,7 @@ class Loader():
             if downstreamNode:
                 downstreamNode.setInput(downstreamInputIndex, newConnector)
 
-    def findLaneNeighbors(self, passName, lane) -> tuple:
+    def findLaneNeighbors(self, passName: str, lane: str) -> tuple:
         '''
         For inserting passName into the given lane, returns (predecessor, successor):
         -predecessor: the connector that the new pass's connector will be built on top of. 
@@ -907,7 +1025,7 @@ class Loader():
 
         return predecessor, successor
 
-    def shiftNodes(self, nodes, axis, delta) -> None:
+    def shiftNodes(self, nodes: list, axis: str, delta: float) -> None:
         '''
         Moves each of the selected nodes by delta units along the given axis ('x' or 'y').
         This is used to make room for a new pass's column when inserting mid-chain.
@@ -921,13 +1039,17 @@ class Loader():
     # ---------------------------------------------------------------------------- #
     #                       Shared reusable building blocks                        #
     # ---------------------------------------------------------------------------- #
-    def makeBackdrop(self, nodes, label, tile_color=None, note_font_size=50.0, z_order=None, note_font='Segoe UI Bold', note_font_color=4294967295, width=None, height=None, padding=50.0, padding_top=100.0) -> nuke.Node:
-        def nodeRight(n):
+    def makeBackdrop(self, nodes: list, label: str, tile_color: int = None, note_font_size: float = 50.0, z_order: float = None, note_font: str = 'Segoe UI Bold', note_font_color: int = 4294967295, width: float = None, height: float = None, padding: float = 50.0, padding_top: float = 100.0) -> nuke.Node:
+        '''
+        Creates a Backdrop around nodes (Backdrops included) with padding, at least 500 wide.
+        width forces the width around the same centre, and height forces the height.
+        '''
+        def nodeRight(n: nuke.Node) -> float:
             if n.Class() == 'BackdropNode':
                 return n.xpos() + n['bdwidth'].value()
             return n.xpos() + n.screenWidth()
 
-        def nodeBottom(n):
+        def nodeBottom(n: nuke.Node) -> float:
             if n.Class() == 'BackdropNode':
                 return n.ypos() + n['bdheight'].value()
             return n.ypos() + n.screenHeight()
@@ -972,7 +1094,7 @@ class Loader():
             bd['note_font_color'].setValue(note_font_color)
         return bd
 
-    def addRotoRectangle(self, rotoNode, box) -> None:
+    def addRotoRectangle(self, rotoNode: nuke.Node, box: tuple) -> None:
         '''
         Adds a simple 4-point rectangle shape to a Roto node's root layer.
         box = (x1, y1, x2, y2)
@@ -988,7 +1110,7 @@ class Loader():
         rootLayer.append(shape)
         curveKnob.changed()
 
-    def addRawRenderData(self, version, passName, beautyReadNode, xpos, ypos) -> tuple[nuke.Node, list]:
+    def addRawRenderData(self, version: str, passName: str, beautyReadNode: nuke.Node, xpos: float, ypos: float) -> tuple[nuke.Node, list]:
         '''
         Unpremults the beauty read for raw render data shuffling.
         '''
@@ -1001,7 +1123,7 @@ class Loader():
             return beautyReadNode, []
         rawReadNode['format'].setValue(PROJECT_FORMAT)
         rawReadNode['on_error'].setValue(3)
-        self.tagPassNode(rawReadNode, passName, PASS_CONFIG.get(passName, {}).get('lane'), role='raw_read')
+        self.tagPassNode(rawReadNode, passName, PASS_CONFIG.get(passName, {}).get('lane', 'main'), role='raw_read')
         addedNodes = []
 
         # Shuffle nodes - raw read is wired as B (input 1) on all three, in1/out1 both set to
@@ -1058,7 +1180,7 @@ class Loader():
 
         return node_Shuffle2_3, addedNodes
 
-    def createDistortionBlock(self, inputNode, xpos, ypos) -> tuple[nuke.Node, nuke.Node]:
+    def createDistortionBlock(self, inputNode: nuke.Node, xpos: float, ypos: float) -> tuple[nuke.Node, nuke.Node]:
         '''
         Builds the distortion/overscan block (Reformat -> LD_3DE4_Radial_Standard_Degree_4 -> Transform -> Crop). 
         Returns the tail node (Crop) and the backdrop that wraps the whole block.
@@ -1095,7 +1217,7 @@ class Loader():
 
         return node_Crop_1, distortionBackdrop
 
-    def createPuzzleMattes(self, readNode, passName, rightEdgeXpos, ypos, startNum) -> nuke.Node:
+    def createPuzzleMattes(self, readNode: nuke.Node, passName: str, rightEdgeXpos: float, ypos: float, startNum: int) -> nuke.Node:
         '''
         Builds the repeatable puzzle matte extraction block, connected directly off the Read node.
         Returns the backdrop that wraps the whole block, or None if this pass's PuzzleMatte
@@ -1190,7 +1312,7 @@ class Loader():
 
         return puzzleMattesBackdrop
 
-    def createAdjustPlaceholder(self, columnBackdrop, ypos, mergeYpos, passName=None, tailNode=None) -> nuke.Node:
+    def createAdjustPlaceholder(self, columnBackdrop: nuke.Node, ypos: float, mergeYpos: float, passName: str = None, tailNode: nuke.Node = None) -> nuke.Node:
         '''
         This builds a plain backdrop that doesn't wrap any nodes.
         There are no nodes to wrap here, this backdrop's size/position only needs to match columnBackdrop's exact xpos/width,
@@ -1210,33 +1332,186 @@ class Loader():
         adjustBackdrop['note_font'].fromScript('Segoe UI Bold')
         adjustBackdrop['note_font_color'].setValue(4294967295)
         if passName:
-            self.tagPassNode(adjustBackdrop, passName, PASS_CONFIG.get(passName, {}).get('lane'), role='adjust')
+            self.tagPassNode(adjustBackdrop, passName, PASS_CONFIG.get(passName, {}).get('lane', 'main'), role='adjust')
+            self.adjustBackdrops[passName] = adjustBackdrop
 
         if tailNode is not None:
-            if PASS_CONFIG.get(passName, {}).get('lane') == 'main':
-                #node_Unpremult_1
-                node_Unpremult_1 = nuke.nodes.Unpremult(xpos=tailNode.xpos(), ypos=ypos+100, inputs=[tailNode])
-                node_Unpremult_1['channels'].fromScript('all')
-                #node_finalBalance_1
-                node_finalBalance_1 = nuke.nodes.finalBalance(xpos=tailNode.xpos(), ypos=ypos+150, inputs=[node_Unpremult_1])
-                return node_finalBalance_1
+            if PASS_CONFIG.get(passName, {}).get('lane') != 'secondary':
+                lightgroup = False
+                tailNode.forceValidate()
+                for c in tailNode.channels():
+                    layer = c.split('.')[0]
+                    if layer.startswith(("c_", "C_")):
+                        lightgroup = True
+                if not PASS_CONFIG.get(passName, {}).get('lightGroups', True):
+                    lightgroup = False
+                if lightgroup:
+                    tail = self.createLightGroups(tailNode, passName)
+                else:
+                    node_Unpremult_1 = nuke.nodes.Unpremult(xpos=tailNode.xpos(), ypos=ypos+100, inputs=[tailNode])
+                    node_Unpremult_1['channels'].fromScript('all')
+                    node_finalBalance_1 = nuke.nodes.finalBalance(xpos=tailNode.xpos(), ypos=ypos+150, inputs=[node_Unpremult_1])
+                    tail = node_finalBalance_1
+                return tail
             return tailNode
 
         return adjustBackdrop
 
-    def resizeAdjustBackdrop(self, passName, backdropBottomYpos) -> None:
+    def createLightGroups(self, tailNode: nuke.Node, passName: str) -> nuke.Node:
+        '''
+        Builds the light group breakout for a main lane pass, below tailNode, after an Unpremult:
+        - one block per c_/C_ layer (createLightGroup), added together starting from black
+        - the original alpha shuffled back in
+        - a single finalBalance on the whole pass beside it
+        A 'Split Light Groups <pass>' Switch picks between the two, defaulting to the single finalBalance.
+        The Switch gets an adjust_height knob that connectMainPasses uses to place the merge below it.
+        Returns the Switch.
+        '''
+        node_Unpremult_1 = nuke.nodes.Unpremult(xpos=tailNode.xpos(), ypos=tailNode.ypos()+251, inputs=[tailNode])
+        node_Unpremult_1['channels'].fromScript('all')
+
+        # Create light group nodes
+        channels = tailNode.channels()
+
+        light_groups = []
+        for c in channels:
+            layer = c.split('.')[0]
+            if layer.startswith(("c_", "C_")) and layer not in light_groups:
+                light_groups.append(layer)
+
+        node_Expression_1 = nuke.nodes.Expression(xpos=tailNode.xpos(), ypos=tailNode.ypos()+370, inputs=[node_Unpremult_1])
+        for i in range(0, 3):
+            node_Expression_1[f"expr{i}"].setValue("0")
+
+        # Construct the LPE adjustments
+        node_Dot_1 = nuke.nodes.Dot(xpos=tailNode.xpos()-164, ypos=tailNode.ypos()+260, inputs=[node_Unpremult_1])
+        prev_dot_node = node_Dot_1
+        prev_merge_node = node_Expression_1
+        layer_backdrops = []
+        for light_group in light_groups:
+            layer_backdrop, node_Dot_LPE, node_Merge_LPE = self.createLightGroup(light_group, passName, tailNode, prev_dot_node, prev_merge_node)
+            layer_backdrops.append(layer_backdrop)
+            prev_dot_node = node_Dot_LPE
+            prev_merge_node = node_Merge_LPE
+
+        node_Dot_alpha = nuke.nodes.Dot(xpos=prev_dot_node.xpos(), ypos=prev_merge_node.ypos()+112, inputs=[prev_dot_node])
+        node_Shuffle_alpha = nuke.nodes.Shuffle2(name=f"alpha_{passName}", xpos=tailNode.xpos(), ypos=prev_merge_node.ypos()+109, inputs=[prev_merge_node, node_Dot_alpha])
+        node_Shuffle_alpha["in2"].setValue("alpha")
+        node_Shuffle_alpha.forceValidate()
+        node_Shuffle_alpha["fromInput2"].setValue("A")
+        node_Shuffle_alpha['mappings'].setValue([(1, 'rgba.alpha', 'rgba.alpha')])
+
+        # Construct the global adjustments
+        node_Dot_3 = nuke.nodes.Dot(xpos=tailNode.xpos()+198, ypos=tailNode.ypos()+260, inputs=[node_Unpremult_1])
+        node_finalBalance_1 = nuke.nodes.finalBalance(xpos=tailNode.xpos()+164, ypos=tailNode.ypos()+370, inputs=[node_Dot_3])
+        node_Dot_4 = nuke.nodes.Dot(xpos=tailNode.xpos()+198, ypos=node_Shuffle_alpha.ypos()+100, inputs=[node_finalBalance_1])
+
+        # Construct the tail
+        node_Switch = nuke.nodes.Switch(name=f"Split Light Groups {passName}", xpos=tailNode.xpos(), ypos=node_Shuffle_alpha.ypos()+97,inputs=[node_Shuffle_alpha, node_Dot_4])
+        node_Switch["which"].setValue("1")
+
+        top = min(bd.ypos() for bd in layer_backdrops)
+        bottom = max(bd.ypos() + bd['bdheight'].value() for bd in layer_backdrops)
+        layerHeight = bottom - top
+
+        node_Switch.addKnob(nuke.Int_Knob('adjust_height'))
+        node_Switch['adjust_height'].setValue(int((max(layerHeight * 2.2, 2500) + 100)))
+
+        return node_Switch
+
+    def createLightGroup(self, light_group: str, passName: str, tailNode: nuke.Node, prev_dot_node: nuke.Node, prev_merge_node: nuke.Node) -> tuple[nuke.Node, nuke.Node, nuke.Node]:
+        '''
+        Builds one light group's block below the previous one: shuffles the layer out, runs it through its own
+        finalBalance, and adds it (plus) onto the previous merge, wrapped in a backdrop named after the light group.
+        Returns (backdrop, dot, merge), where the dot and merge are what the next light group chains from.
+        '''
+        if light_group.startswith(("c_", "C_")):
+            light_group_name = light_group.split("_", 1)[1]
+        else:
+            light_group_name = light_group
+        node_Dot_2 = nuke.nodes.Dot(xpos=prev_dot_node.xpos(), ypos=prev_dot_node.ypos()+251, inputs=[prev_dot_node])
+        node_Shuffle_LPE = nuke.nodes.Shuffle2(name=f"shuffle_{passName}_{light_group_name}", xpos=prev_dot_node.xpos()+45, ypos=prev_dot_node.ypos()+224, inputs=[node_Dot_2])
+        node_Shuffle_LPE["in1"].setValue(light_group)
+        node_Shuffle_LPE["postage_stamp"].setValue(True)
+        node_finalBalance_layer = self.createLightGroupFinalBalance(light_group_name, node_Shuffle_LPE, passName)
+        node_Dot_3 = nuke.nodes.Dot(xpos=prev_dot_node.xpos()+79, ypos=prev_dot_node.ypos()+365, inputs=[node_finalBalance_layer])
+        node_Merge = nuke.nodes.Merge2(name=f"Merge_{passName}_{light_group_name}", xpos=tailNode.xpos(), ypos=prev_dot_node.ypos()+362, inputs=[prev_merge_node, node_Dot_3])
+        node_Merge["operation"].setValue("plus")
+
+        layer_backdrop = nuke.nodes.BackdropNode(xpos=node_Dot_2.xpos()-40, ypos=node_Dot_2.ypos()-105, inputs=[])
+        backdrop_width = node_Merge.xpos() + node_Merge.screenWidth() - node_Dot_2.xpos() + 60
+        layer_backdrop['bdwidth'].setValue(backdrop_width)
+        backdrop_height = node_Merge.ypos() - node_Shuffle_LPE.ypos() + 100
+        layer_backdrop['bdheight'].setValue(backdrop_height)
+        layer_backdrop['tile_color'].setValue(623867903)
+        layer_backdrop['label'].setValue(light_group_name)
+        layer_backdrop['z_order'].setValue(1.0)
+        layer_backdrop['note_font_size'].setValue(50.0)
+        layer_backdrop['note_font'].fromScript('Segoe UI Bold')
+        layer_backdrop['note_font_color'].setValue(4294967295)
+
+        return layer_backdrop, node_Dot_2, node_Merge        
+
+    def createLightGroupFinalBalance(self, lightGroup: str, prevNode: nuke.Node, passName: str) -> nuke.Node:
+        '''
+        Creates a finalBalance gizmo, converts it to a Group named finalBalance_<pass>_<lightGroup>, and points each
+        of its internal lobe Shuffles at that light group's layer (e.g. directdiffuse_<lightGroup>).
+        The selection is cleared while the gizmo is created, so it doesn't connect to selected nodes, then restored.
+        Returns the Group.
+        '''
+        previously_selected = list(nuke.selectedNodes())  
+
+        try:  
+            # No nodes should be selected or else they become connected when making a group
+            for node in previously_selected:  
+                node.setSelected(False)  
+
+            node_finalBalance_gizmo = nuke.nodes.finalBalance(inputs=[])  
+            node_finalBalance_pass = node_finalBalance_gizmo.makeGroup()  
+        finally:  
+            for node in previously_selected:  
+                node.setSelected(True)  
+
+        node_finalBalance_pass["name"].setValue(f"finalBalance_{passName}_{lightGroup}")
+        node_finalBalance_pass.setXpos(prevNode.xpos())
+        node_finalBalance_pass.setYpos(prevNode.ypos() + 87)
+        node_finalBalance_pass.setInput(0, prevNode)
+
+        nuke.delete(node_finalBalance_gizmo)
+        
+        node_finalBalance_pass.begin()
+        try:  
+            layer_dict = {
+                "direct": "directdiffuse",
+                "indirect": "indirectdiffuse",
+                "emission": "combinedemission",
+                "reflection": "combinedglossyreflection",
+                "volume": "combinedvolume",
+                "transmission": "glossytransmission",
+                "sss": "sss",
+                "coat": "coat",
+            }
+
+            for node_name, layer_name in layer_dict.items():
+                layer_node = node_finalBalance_pass.node(node_name)
+                layer_node["in1"].setValue(f"{layer_name}_{lightGroup}")
+        finally:
+            node_finalBalance_pass.end()
+
+        return node_finalBalance_pass
+
+    def resizeAdjustBackdrop(self, passName: str, backdropBottomYpos: float) -> None:
         '''
         Shrinks/grows a pass's ADJUST placeholder, because secondary lane passes' layout makes each passes' adjust 
         backdrop ends up at different heights, so the ADJUST backdrop needs to be resized to match the new connector's 
         actual y position.
+        Only resizes the backdrop this Loader created, so ADJUST backdrops from earlier builds in the script are left alone.
         '''
-        adjustBackdrop = next((n for n in nuke.allNodes('BackdropNode')
-            if n.knob('comp_pass') and n['comp_pass'].value() == passName
-            and n.knob('comp_role') and n['comp_role'].value() == 'adjust'), None)
+        adjustBackdrop = self.adjustBackdrops.get(passName)
         if adjustBackdrop:
             adjustBackdrop['bdheight'].setValue(backdropBottomYpos - adjustBackdrop.ypos())
 
-    def createLensTreatment(self, inputNode, xpos, ypos) -> nuke.Node:
+    def createLensTreatment(self, inputNode: nuke.Node, xpos: float, ypos: float) -> nuke.Node:
         '''
         Builds the custom settings for the LENS TREATMENT block that sits right before the final output write.
         '''
@@ -1253,7 +1528,7 @@ class Loader():
 
         return node_KisLensTreatments_1
 
-    def tagPassNode(self, node, passName, lane, role='connector') -> nuke.Node:
+    def tagPassNode(self, node: nuke.Node, passName: str, lane: str, role: str = 'connector') -> nuke.Node:
         '''
         Adds hidden metadata knobs identifying which pass/lane/role a node belongs to, so a later-built pass can find it again by querying nuke.allNodes().
         - comp_pass: the pass name key from PASS_CONFIG, or an "extra" pass folder name found on disk. "None" for nodes not tied to one pass (plate, CG OVER).
@@ -1276,7 +1551,7 @@ class Loader():
             node[knobName].setValue(value)
         return node
 
-    def mergePass(self, base, addition, xpos, ypos, operation=None, mix=None, indicators=None, label='OVER', draw_backdrop=True, columnBackdrop=None, passName=None, premult=False, sideBySide=False, extraBackdropNodes=None) -> nuke.Node:
+    def mergePass(self, base: nuke.Node, addition: nuke.Node, xpos: float, ypos: float, operation: str = None, mix: float = None, indicators: float = None, label: str = 'OVER', draw_backdrop: bool = True, columnBackdrop: nuke.Node = None, passName: str = None, premult: bool = False, sideBySide: bool = False, extraBackdropNodes: list = None) -> nuke.Node:
         '''
         Creates the pass merging block.
         Essentially it builds Remove and Merge nodes, with the option to set the Merge operation, mix, and indicators.
@@ -1320,14 +1595,14 @@ class Loader():
                 bd['bdwidth'].setValue(columnBackdrop['bdwidth'].value())
 
         if passName:
-            self.tagPassNode(node_Merge2_1, passName, PASS_CONFIG.get(passName, {}).get('lane'))
+            self.tagPassNode(node_Merge2_1, passName, PASS_CONFIG.get(passName, {}).get('lane', 'main'))
 
         return node_Merge2_1
 
     # ---------------------------------------------------------------------------------- #
     #                            Custom functions for passes                             #
     # ---------------------------------------------------------------------------------- #
-    def createShadowPass(self, readNode, inputNode, xpos, ypos, mergeYpos, columnLabel, distortionBackdrop, rawDataNodes=None) -> nuke.Node:
+    def createShadowPass(self, readNode: nuke.Node, inputNode: nuke.Node, xpos: float, ypos: float, mergeYpos: float, columnLabel: str, distortionBackdrop: nuke.Node, rawDataNodes: list = None) -> nuke.Node:
         '''
         Builds the custom setup for the SHADOW (envshd) pass.
         '''
@@ -1357,7 +1632,7 @@ class Loader():
 
         return node_Invert_1
 
-    def createAoPass(self, readNode, inputNode, xpos, ypos, mergeYpos, columnLabel, distortionBackdrop, rawDataNodes=None) -> nuke.Node:
+    def createAoPass(self, readNode: nuke.Node, inputNode: nuke.Node, xpos: float, ypos: float, mergeYpos: float, columnLabel: str, distortionBackdrop: nuke.Node, rawDataNodes: list = None) -> nuke.Node:
         '''
         Builds the custom setup for the AO (ambient_occlusion) pass.
         '''
@@ -1413,7 +1688,7 @@ class Loader():
 
         return node_Merge2_1
 
-    def createReflOPass(self, readNode, inputNode, xpos, ypos, mergeYpos, columnLabel, distortionBackdrop, rawDataNodes=None) -> nuke.Node:
+    def createReflOPass(self, readNode: nuke.Node, inputNode: nuke.Node, xpos: float, ypos: float, mergeYpos: float, columnLabel: str, distortionBackdrop: nuke.Node, rawDataNodes: list = None) -> nuke.Node:
         '''
         Builds the custom setup for the REFL O (env_reflection_occlu) pass
         '''
@@ -1439,7 +1714,7 @@ class Loader():
 
         return node_Shuffle2_1
 
-    def createReflPass(self, readNode, inputNode, xpos, ypos, mergeYpos, columnLabel, distortionBackdrop, rawDataNodes=None) -> nuke.Node:
+    def createReflPass(self, readNode: nuke.Node, inputNode: nuke.Node, xpos: float, ypos: float, mergeYpos: float, columnLabel: str, distortionBackdrop: nuke.Node, rawDataNodes: list = None) -> nuke.Node:
         '''
         Builds the custom setup for the REFL (env_reflection) pass. No treatment between
         distortion and merge - the column tail is the distortion tail itself.
@@ -1459,7 +1734,11 @@ class Loader():
         return inputNode
 
 class CompBuilderKarma(QtWidgets.QWidget):
-    def __init__(self, parent = None):
+    '''
+    Panel with the shot info, lighting version menu (Lock to Latest, Refresh), instructions,
+    and the Construct Comp, Update Lighting, Bring In New Passes and Import Camera buttons.
+    '''
+    def __init__(self, parent: QtWidgets.QWidget = None) -> None:
         QtWidgets.QWidget.__init__(self, parent)
         self.loader = Loader()
         self.setWindowFlags(QtCore.Qt.WindowStaysOnTopHint)
@@ -1472,7 +1751,10 @@ class CompBuilderKarma(QtWidgets.QWidget):
         div.setMaximumHeight (2)
         return div
 
-    def instructionLabel(self, text) -> QtWidgets.QWidget:
+    def instructionLabel(self, text: str) -> QtWidgets.QWidget:
+        '''
+        Returns a word-wrapped label for one line of the instructions.
+        '''
         label = QtWidgets.QLabel(text)
         label.setWordWrap(True)
         return label
@@ -1502,7 +1784,7 @@ class CompBuilderKarma(QtWidgets.QWidget):
 
         return container
 
-    def onLockVersionToggled(self, checked):
+    def onLockVersionToggled(self, checked: bool) -> None:
         """ When locked, greys out every version except the latest (index 0) so it can't be selected. """
         model = self.versionMenu.model()
         for i in range(model.rowCount()):
@@ -1510,7 +1792,10 @@ class CompBuilderKarma(QtWidgets.QWidget):
         if checked:
             self.versionMenu.setCurrentIndex(0)
 
-    def onRefreshVersions(self):
+    def onRefreshVersions(self) -> None:
+        '''
+        Re-lists the versions on disk, keeps the current selection if unlocked and it still exists, and reapplies the lock.
+        '''
         currentSelection = self.versionMenu.currentText()
         self.loader.refreshVersions()
         self.versionMenu.clear()
@@ -1519,7 +1804,10 @@ class CompBuilderKarma(QtWidgets.QWidget):
             self.versionMenu.setCurrentText(currentSelection)
         self.onLockVersionToggled(self.lockVersionCheckbox.isChecked())
 
-    def makeUI(self):
+    def makeUI(self) -> None:
+        '''
+        Creates the panel's widgets. The buttons act on the version selected in the menu.
+        '''
         self.layout = QtWidgets.QVBoxLayout()
         self.setWindowTitle("Comp Builder Karma")
         self.setObjectName("CompBuilderKarma")
@@ -1583,7 +1871,11 @@ class CompBuilderKarma(QtWidgets.QWidget):
         self.layout.addStretch()
         return
 
-def compBuilderKarma():
+def compBuilderKarma() -> None:
+    '''
+    Menu entry point. Opens the Comp Builder Karma panel in the Properties pane.
+    Stops if the open script is still comp_latest.nk (save first) or there is no ShotGrid entity context.
+    '''
     nuke.CompBuilderKarma = CompBuilderKarma
     if nuke.root().name().split(os.sep)[-1] == 'comp_latest.nk':
         nuke.alert("Save your file first!")
@@ -1599,3 +1891,6 @@ def compBuilderKarma():
             nuke.alert("Unable to open builder." + str(e))
     else:
         nuke.alert("Unable to open builder. Make sure you're in a Shotgrid context first!")
+
+if __name__ == "__main__":
+    compBuilderKarma()
