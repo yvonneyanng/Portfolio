@@ -1,3 +1,12 @@
+"""Updates a rig and publishes the animation caches for one shot without the Maya UI.
+
+Opens the next version of the shot's animation scene, updates the given rig
+asset, then validates and publishes the caches. It can also post a Flow note
+summarising the logs of a rollout across several shots. Prints a
+[RESULT] OK or [RESULT] FAILED line at the end so the caller can tell how the
+shot went.
+"""
+
 import os
 import sys
 import argparse
@@ -14,6 +23,17 @@ from maya_pipeline.ala_tools import ala_UsdRollout
 
 
 def find_animation_task(shot):
+    """Finds the shot's animation task in the current project.
+
+    Args:
+        shot: The shot code, e.g. obs01_050.
+
+    Returns:
+        The task, with its id, content and entity.
+
+    Raises:
+        RuntimeError: If the shot has no animation task.
+    """
     sg = shotgun_utils.get_tk().shotgun
     project_id = shotgun_utils.get_project_id()
 
@@ -35,6 +55,17 @@ def find_animation_task(shot):
 
 
 def bootstrap_engine(task):
+    """Starts the tk-maya engine in the task's context.
+
+    While bootstrapping, "Cannot open project" errors from setting the Maya
+    project are printed and skipped.
+
+    Args:
+        task: The animation task to start the engine in.
+
+    Returns:
+        The running engine, or the one already running if there is one.
+    """
     engine = sgtk.platform.current_engine()
     if engine:
         print("Engine already running: %s" % engine)
@@ -59,6 +90,7 @@ def bootstrap_engine(task):
 
 
 def print_references():
+    """Prints the scene's references, each marked as WIP or published."""
     refs = cmds.file(query=True, reference=True) or []
     print("References: %d" % len(refs))
     for ref in refs:
@@ -67,6 +99,11 @@ def print_references():
 
 
 def print_publish_tasks(manager):
+    """Prints each publish item with the plugins that will run on it.
+
+    Args:
+        manager: The publish manager holding the collected items.
+    """
     print("Publish items:")
     for item in manager.tree:
         active = [task.plugin.name for task in item.tasks if task.active]
@@ -74,6 +111,13 @@ def print_publish_tasks(manager):
 
 
 def main():
+    """Rolls out the rig to one shot, or posts the summary note.
+
+    With --notify-log-dir, posts a Flow note summarising the shot logs and
+    stops. Otherwise starts the engine in the shot's animation task, opens
+    the next version of the scene, updates the rig, then validates, saves and
+    publishes the caches.
+    """
     parser = argparse.ArgumentParser(description="Update rigs and publish caches for one shot, headless.")
     parser.add_argument("-s", "--shot", help="Shot code, e.g. obs01_050")
     parser.add_argument("-a", "--asset", required=True, help="Rig asset being rolled out, e.g. charMonster01")
