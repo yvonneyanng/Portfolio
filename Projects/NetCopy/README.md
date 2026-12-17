@@ -7,4 +7,4 @@ A shared node clipboard that lets artists export a node selection and paste it o
 | `NetcopyKatana.py` | Katana version. |
 | `netcopy_nuke.py` | Nuke version. |
 
-Both build on a shared `NetCopy` base class from the pipeline, which isn't included here. Breakdown on [yvonneyang.me](https://yvonneyang.me/).
+Both build on a shared `NetCopy` base class from the pipeline, which isn't included here.

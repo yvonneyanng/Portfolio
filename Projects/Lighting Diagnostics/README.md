@@ -5,5 +5,3 @@ Builds a diagnostic Nuke graph for lighting review, with slap comp, LPEs, passes
 | File | What it does |
 |---|---|
 | `lightingDiagnostics.py` | Finds the rendered passes on disk and builds the diagnostic graph for VFX or CG shots, with a small UI. |
-
-Breakdown on [yvonneyang.me](https://yvonneyang.me/).

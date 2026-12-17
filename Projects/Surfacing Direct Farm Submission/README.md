@@ -8,5 +8,3 @@ Sends a surfacing asset straight to the farm, which renders the lighting passes,
 | `surfacing_contact_sheet.py` | Builds the oiiotool command that tiles the four passes and their AOVs into a contact sheet frame. |
 | `sgreview.py` | Farm task that submits the review movie to ShotGrid. |
 | `surfacing_publish.py` | Farm task that publishes the hip file, and optionally the USD. |
-
-Breakdown on [yvonneyang.me](https://yvonneyang.me/).
